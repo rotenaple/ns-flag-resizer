@@ -134,7 +134,9 @@
     </fieldset>
 
     <fieldset id="resultsCard" style="display:none">
-      <legend>Results (ranked by SSIM)</legend>
+      <legend>Results (Pareto-optimal, ranked by SSIM)</legend>
+      <p id="sweetSpotNote" class="hint" style="margin:0 0 .5rem;display:none"></p>
+      <canvas id="rdChart" width="760" height="150" style="width:100%;max-width:760px;height:auto;border:1px solid #ddd;margin-bottom:.6rem;display:none"></canvas>
       <table>
         <thead>
           <tr>
@@ -807,22 +809,25 @@ runBtn.onclick = async () => {
             return;
           }
           if (m.type === 'result') {
+            const list = m.candidates || (m.candidate ? [m.candidate] : []);
             if (m.error) {
               logLine(`Skipped ${m.label || 'task'}: ${m.error}`);
-            } else if (m.candidate) {
-              try {
-                const cData = await renderSvgToImageData(m.candidate.svg, 600);
-                const met = calcMetrics(cData, refData);
-                const cid = 'c' + Math.random().toString(36).slice(2, 8);
-                const rec = { ...m.candidate, id: cid, ssim: met.ssim, psnr: met.psnr };
-                candidates.push(rec);
-                candidates.sort((a, b) => (b.ssim - a.ssim) || (b.psnr - a.psnr) || (a.bytes - b.bytes));
-                candStore[cid] = rec;
-                renderTable(candidates);
-                logLine(`${rec.label} ${Math.round(rec.scale*100)}% (${rec.params}) -> ${rec.bytes.toLocaleString()} B | SSIM ${rec.ssim.toFixed(4)} | PSNR ${rec.psnr.toFixed(2)} dB`);
-              } catch (err) {
-                logLine(`Render failed for ${m.candidate.label} ${Math.round(m.candidate.scale*100)}%: ${err.message}`);
+            } else if (list.length) {
+              for (const cand of list) {
+                try {
+                  const cData = await renderSvgToImageData(cand.svg, 600);
+                  const met = calcMetrics(cData, refData);
+                  const cid = 'c' + Math.random().toString(36).slice(2, 8);
+                  const rec = { ...cand, id: cid, ssim: met.ssim, psnr: met.psnr };
+                  candidates.push(rec);
+                  candStore[cid] = rec;
+                  logLine(`${rec.label} ${Math.round(rec.scale*100)}% (${rec.params}) -> ${rec.bytes.toLocaleString()} B | SSIM ${rec.ssim.toFixed(4)} | PSNR ${rec.psnr.toFixed(2)} dB`);
+                } catch (err) {
+                  logLine(`Render failed for ${cand.label} ${Math.round(cand.scale*100)}%: ${err.message}`);
+                }
               }
+              candidates.sort((a, b) => (b.ssim - a.ssim) || (b.psnr - a.psnr) || (a.bytes - b.bytes));
+              renderTable(candidates);
             } else {
               logLine(`${m.label || 'config'} ${m.scale ? Math.round(m.scale*100)+'%' : ''} — over target`);
             }
@@ -837,8 +842,15 @@ runBtn.onclick = async () => {
       if (!candidates.length) {
         document.getElementById('statusText').textContent = 'No configuration fit under target size.';
       } else {
-        document.getElementById('statusText').textContent = `Done. Best: ${candidates[0].label} (${(candidates[0].bytes/1000).toFixed(1)} KB, SSIM ${candidates[0].ssim.toFixed(4)})`;
-        window.previewCand(candidates[0].id);
+        const { sweetSpot } = analyzeTradeoff(candidates);
+        const best = candidates[0];
+        let status = `Done. Best: ${best.label} (${(best.bytes/1000).toFixed(1)} KB, SSIM ${best.ssim.toFixed(4)})`;
+        if (sweetSpot) {
+          const pct = Math.round((1 - sweetSpot.bytes / best.bytes) * 100);
+          status += ` · Sweet spot: ${sweetSpot.label} (${(sweetSpot.bytes/1000).toFixed(1)} KB, -${pct}% size, SSIM ${sweetSpot.ssim.toFixed(4)})`;
+        }
+        document.getElementById('statusText').textContent = status;
+        window.previewCand(best.id);
       }
     }
   } catch (err) {
@@ -850,11 +862,95 @@ runBtn.onclick = async () => {
   }
 };
 
+function analyzeTradeoff(cands) {
+  if (!cands.length) return { frontier: [], sweetSpot: null };
+  const bySize = [...cands].sort((a, b) => (a.bytes - b.bytes) || (b.ssim - a.ssim));
+  const frontier = [];
+  let maxSsim = -1;
+  for (const c of bySize) {
+    if (c.ssim > maxSsim + 1e-6) {
+      frontier.push(c);
+      maxSsim = c.ssim;
+    }
+  }
+  const best = frontier[frontier.length - 1];
+  // Sweet spot: smallest Pareto-optimal candidate within 0.004 SSIM of best and at least 15% smaller
+  const sweetSpot = frontier.find(c => c.id !== best.id && (best.ssim - c.ssim) <= 0.004 && c.bytes <= best.bytes * 0.85) || null;
+  return { frontier, sweetSpot };
+}
+
+function renderRdChart(cands, frontier, best, sweetSpot) {
+  const cv = document.getElementById('rdChart');
+  if (frontier.length < 2) { cv.style.display = 'none'; return; }
+  cv.style.display = 'block';
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  const pad = { l: 48, r: 16, t: 14, b: 24 };
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#fafafa';
+  ctx.fillRect(0, 0, W, H);
+
+  const minB = Math.min(...cands.map(c => c.bytes)) * 0.9;
+  const maxB = Math.max(...cands.map(c => c.bytes)) * 1.03;
+  const minS = Math.max(0, Math.min(...frontier.map(c => c.ssim)) - 0.005);
+  const maxS = Math.min(1, Math.max(...frontier.map(c => c.ssim)) + 0.002);
+  const sx = b => pad.l + ((b - minB) / Math.max(1, maxB - minB)) * (W - pad.l - pad.r);
+  const sy = s => H - pad.b - ((s - minS) / Math.max(1e-4, maxS - minS)) * (H - pad.t - pad.b);
+
+  ctx.strokeStyle = '#ddd'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, H - pad.b); ctx.lineTo(W - pad.r, H - pad.b);
+  ctx.stroke();
+
+  ctx.fillStyle = '#666'; ctx.font = '11px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(maxS.toFixed(3), pad.l - 5, pad.t + 8);
+  ctx.fillText(minS.toFixed(3), pad.l - 5, H - pad.b);
+  ctx.textAlign = 'left';
+  ctx.fillText((minB / 1000).toFixed(0) + ' KB', pad.l, H - 7);
+  ctx.textAlign = 'right';
+  ctx.fillText((maxB / 1000).toFixed(0) + ' KB', W - pad.r, H - 7);
+
+  // All tested points
+  ctx.fillStyle = '#ccc';
+  for (const c of cands) {
+    ctx.beginPath(); ctx.arc(sx(c.bytes), sy(c.ssim), 2.5, 0, Math.PI * 2); ctx.fill();
+  }
+  // Pareto frontier line
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  frontier.forEach((c, i) => i ? ctx.lineTo(sx(c.bytes), sy(c.ssim)) : ctx.moveTo(sx(c.bytes), sy(c.ssim)));
+  ctx.stroke();
+  for (const c of frontier) {
+    const isBest = c.id === best.id, isSweet = sweetSpot && c.id === sweetSpot.id;
+    ctx.fillStyle = isBest ? '#164' : (isSweet ? '#c70' : '#222');
+    ctx.beginPath(); ctx.arc(sx(c.bytes), sy(c.ssim), (isBest || isSweet) ? 4.5 : 3, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
 function renderTable(cands) {
   document.getElementById('resultsCard').style.display = 'block';
-  document.getElementById('tbody').innerHTML = cands.map((c, i) => `
+  const { frontier, sweetSpot } = analyzeTradeoff(cands);
+  const shown = [...frontier].reverse(); // highest SSIM first
+  const best = shown[0];
+  renderRdChart(cands, frontier, best, sweetSpot);
+
+  const note = document.getElementById('sweetSpotNote');
+  if (sweetSpot) {
+    const pct = Math.round((1 - sweetSpot.bytes / best.bytes) * 100);
+    note.style.display = 'block';
+    note.innerHTML = `Diminishing returns above <b>${(sweetSpot.bytes/1000).toFixed(1)} KB</b>: <b>${sweetSpot.label}</b> (${sweetSpot.params}) is <b>${pct}% smaller</b> than best with only ${(best.ssim - sweetSpot.ssim).toFixed(4)} lower SSIM.`;
+  } else {
+    note.style.display = 'none';
+  }
+
+  document.getElementById('tbody').innerHTML = shown.map((c, i) => {
+    let rank = i + 1;
+    if (i === 0) rank = '<span class="tag tag-ok">best</span>';
+    else if (sweetSpot && c.id === sweetSpot.id) rank = '<span class="tag tag-warn">sweet spot</span>';
+    return `
     <tr id="row-${c.id}">
-      <td>${i === 0 ? '<span class="tag tag-ok">best</span>' : i + 1}</td>
+      <td>${rank}</td>
       <td>${c.label}</td>
       <td>${c.dims} (${Math.round(c.scale*100)}%)</td>
       <td>${c.params}</td>
@@ -865,7 +961,8 @@ function renderTable(cands) {
         <button onclick="previewCand('${c.id}')">Preview</button>
         <button onclick="downloadCand('${c.id}')">Download</button>
       </td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 }
 
 window.previewCand = cid => {

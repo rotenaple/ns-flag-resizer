@@ -138,9 +138,7 @@ self.onmessage = async (e) => {
         resized[d.idx] = new ImageData(new Uint8ClampedArray(d.rgba), d.width, d.height);
       }
 
-      let outSvg = null;
-      let outLen = 0;
-      let paramDesc = '';
+      const kept = [];
 
       if (mode === 'mono_webp') {
         const pl = { ...STATE.fixedPayloads };
@@ -155,14 +153,13 @@ self.onmessage = async (e) => {
           const svg = assemble(pl);
           const len = encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
-            outSvg = svg;
-            outLen = len;
-            paramDesc = `lossless N=${extra.levels}`;
+            kept.push({ params: `lossless N=${extra.levels}`, bytes: len, svg });
           }
         }
       } else {
-        // Binary search quality 1..98
+        // Binary search quality 1..98; also keep well-spaced smaller fitting points to map diminishing returns
         let lo = 1, hi = 98;
+        const fitPoints = [];
         while (lo <= hi) {
           const q = (lo + hi) >> 1;
           const pl = { ...STATE.fixedPayloads };
@@ -184,12 +181,19 @@ self.onmessage = async (e) => {
           const svg = assemble(pl);
           const len = encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
-            outSvg = svg;
-            outLen = len;
-            paramDesc = `q=${q}` + (mode === 'webp' && (extra.aq ?? 100) < 100 ? ` aq=${extra.aq}` : '');
+            const desc = `q=${q}` + (mode === 'webp' && (extra.aq ?? 100) < 100 ? ` aq=${extra.aq}` : '');
+            fitPoints.push({ q, bytes: len, params: desc, svg });
             lo = q + 1;
           } else {
             hi = q - 1;
+          }
+        }
+        fitPoints.sort((a, b) => b.bytes - a.bytes);
+        let lastBytes = Infinity;
+        for (const p of fitPoints) {
+          if (!kept.length || p.bytes <= lastBytes * 0.8) {
+            kept.push(p);
+            lastBytes = p.bytes;
           }
         }
       }
@@ -201,12 +205,10 @@ self.onmessage = async (e) => {
         taskId,
         label,
         scale,
-        candidate: outSvg
-          ? { label, scale, dims, params: paramDesc, bytes: outLen, svg: outSvg }
-          : null,
+        candidates: kept.map((p) => ({ label, scale, dims, params: p.params, bytes: p.bytes, svg: p.svg })),
       });
     } catch (err) {
-      self.postMessage({ type: 'result', taskId, label, scale, candidate: null, error: String(err) });
+      self.postMessage({ type: 'result', taskId, label, scale, candidates: [], error: String(err) });
     }
   }
 };
