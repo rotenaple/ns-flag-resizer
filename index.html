@@ -1,0 +1,1060 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NationStates Flag Resizer</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 1.5rem auto;
+    width: min(100% - 2rem, 56rem);
+    background: #fff;
+    color: #222;
+    font: 1rem/1.45 system-ui, sans-serif;
+  }
+  h1 { margin: 0; font-size: 1.5rem; }
+  h2 { margin: 0 0 .4rem; font-size: 1rem; }
+  p { margin: .45rem 0 .9rem; }
+  fieldset { margin: 1rem 0; padding: .65rem .85rem .85rem; border: 1px solid #bbb; }
+  legend { font-weight: 600; padding: 0 .3rem; }
+  input, select, button { font: inherit; }
+  input[type="file"] { max-width: 100%; }
+  input[type="number"] { width: 5.5rem; }
+  :is(button, input[type="number"]) { padding: .25rem .5rem; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .tabs { display: flex; gap: .5rem; margin: .8rem 0 1rem; }
+  .tab { background: #f4f4f4; border: 1px solid #bbb; }
+  .tab.active { background: #222; color: #fff; border-color: #222; }
+  .row { display: flex; flex-wrap: wrap; gap: .6rem 1.1rem; align-items: center; }
+  .drop {
+    border: 1px dashed #999;
+    padding: 1rem;
+    text-align: center;
+    cursor: pointer;
+    background: #fafafa;
+    margin-bottom: .75rem;
+  }
+  .drop.drag { border-color: #222; background: #f0f0f0; }
+  .hint { color: #555; font-size: .88rem; }
+  .prog-bar { height: 6px; background: #e6e6e6; margin: .5rem 0; }
+  .prog-fill { height: 100%; background: #222; width: 0%; transition: width .15s; }
+  .logs {
+    font: .82rem/1.35 ui-monospace, Consolas, monospace;
+    color: #444;
+    background: #f7f7f7;
+    border: 1px solid #ddd;
+    padding: .5rem .65rem;
+    max-height: 8.5rem;
+    overflow: auto;
+    white-space: pre-wrap;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #ddd; }
+  th { color: #555; font-weight: 600; }
+  tr.selected { background: #f2f5ff; }
+  .tag { font-size: .78rem; padding: .1rem .35rem; border: 1px solid #bbb; background: #f4f4f4; }
+  .tag-ok { border-color: #4a9; color: #164; background: #eefaf4; }
+  .tag-warn { border-color: #c93; color: #740; background: #fef8ea; }
+  .tag-bad { border-color: #c55; color: #811; background: #fdeeee; }
+  .previews { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1rem; }
+  .previews-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: .8rem; margin-top: 1rem; }
+  .pane { text-align: center; }
+  .pane img, .pane canvas {
+    display: block;
+    margin: 0 auto;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 400px;
+    object-fit: contain;
+    outline: 1px solid #aaa;
+    background: repeating-conic-gradient(#e4e4e4 0% 25%, #fff 0% 50%) 0 0 / 16px 16px;
+  }
+  .pane-title { font-size: .85rem; color: #555; margin-bottom: .35rem; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
+  .wipe-wrap {
+    position: relative;
+    display: inline-block;
+    width: min(100%, 460px);
+    margin-top: .8rem;
+    outline: 1px solid #aaa;
+    background: repeating-conic-gradient(#e4e4e4 0% 25%, #fff 0% 50%) 0 0 / 16px 16px;
+    user-select: none;
+  }
+  .wipe-wrap img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .wipe-top { position: absolute; inset: 0; overflow: hidden; }
+  .wipe-line { position: absolute; top: 0; bottom: 0; width: 2px; background: #222; pointer-events: none; }
+  .wipe-slider { width: min(100%, 460px); margin-top: .5rem; }
+  @media (max-width: 720px) { .previews, .previews-3, .grid-2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <h1>NationStates Flag Resizer</h1>
+  <p class="hint">Re-encodes rasters embedded in SVGs to fit a target size while maximizing visual fidelity. Runs locally in your browser using Web Workers. For the best effect, use the highest-resolution source image available.</p>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="opt">Optimize</button>
+    <button class="tab" data-tab="diff">Compare Before / After</button>
+  </div>
+
+  <!-- TAB 1: OPTIMIZE -->
+  <div id="tab-opt">
+    <fieldset>
+      <legend>Input &amp; Settings</legend>
+      <div id="drop" class="drop">
+        <span id="fileLabel">Drop an image here, or click to select</span>
+        <input id="fileInput" type="file" accept=".svg,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff,image/*" hidden>
+      </div>
+      <div class="row">
+        <label>Target (KB) <input id="targetKb" type="number" value="150" min="10" max="5000"></label>
+        <label><input id="optWebp" type="checkbox" checked> WebP</label>
+        <label><input id="optAvif" type="checkbox" checked> AVIF</label>
+        <label><input id="optJpeg" type="checkbox"> JPEG</label>
+        <label><input id="optBake" type="checkbox" checked title="Flattens nested transforms into viewBox coordinates"> Flatten transforms</label>
+        <label><input id="optSvgo" type="checkbox" checked> Minify SVG</label>
+        <button id="runBtn" disabled>Optimize</button>
+        <button id="cancelBtn" style="display:none">Cancel</button>
+      </div>
+      <p class="hint" style="margin-bottom:0">
+        <b>SSIM</b> (0–1, higher is closer): structural similarity to the original (0.98+ virtually identical, 0.90–0.95 very close).
+        <b>PSNR</b> (dB, higher is lower pixel error): 30+ dB is good, 40+ dB near-lossless.
+      </p>
+    </fieldset>
+
+    <fieldset id="progressCard" style="display:none">
+      <legend>Progress</legend>
+      <div class="row" style="justify-content:space-between;font-size:.9rem">
+        <span id="statusText">Starting...</span>
+        <span id="stepText" class="hint"></span>
+      </div>
+      <div class="prog-bar"><div id="progFill" class="prog-fill"></div></div>
+      <div id="logs" class="logs"></div>
+    </fieldset>
+
+    <fieldset id="resultsCard" style="display:none">
+      <legend>Results (ranked by SSIM)</legend>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Method</th><th>Resolution</th><th>Params</th><th>Size</th>
+            <th title="Structural Similarity Index (0-1, higher = closer)">SSIM</th>
+            <th title="Peak Signal-to-Noise Ratio in dB (higher = lower error)">PSNR</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+      <div id="compareBox" class="previews" style="display:none">
+        <div class="pane"><div class="pane-title">Original</div><img id="imgOrig"></div>
+        <div class="pane"><div class="pane-title" id="candTitle">Candidate</div><img id="imgCand"></div>
+      </div>
+    </fieldset>
+  
+  </div>
+
+  <!-- TAB 2: COMPARE -->
+  <div id="tab-diff" style="display:none">
+    <fieldset>
+      <legend>Compare Two Images / SVGs</legend>
+      <p class="hint" style="margin-top:0">Drop two iterations of an image to compare visual changes, pixel differences, and embedded image metadata.</p>
+      <div class="grid-2">
+        <div id="dropBefore" class="drop">
+          <span id="beforeLabel">Drop <b>Before</b> image</span>
+          <input id="beforeInput" type="file" accept=".svg,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/*" hidden>
+        </div>
+        <div id="dropAfter" class="drop">
+          <span id="afterLabel">Drop <b>After</b> image</span>
+          <input id="afterInput" type="file" accept=".svg,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/*" hidden>
+        </div>
+      </div>
+      <button id="diffBtn" disabled>Compare</button>
+    </fieldset>
+
+    <fieldset id="diffResults" style="display:none">
+      <legend>Comparison</legend>
+      <p id="diffSummary" class="hint" style="margin-top:0"></p>
+      <div class="row" style="margin-bottom:.75rem">
+        <button id="modeSide" class="tab active" type="button">Side-by-Side + Diff</button>
+        <button id="modeWipe" class="tab" type="button">Split Slider</button>
+        <button id="modeFlip" class="tab" type="button">Flip (Before / After)</button>
+      </div>
+
+      <div id="viewSide" class="previews-3">
+        <div class="pane"><div class="pane-title">Before</div><img id="diffImgBefore"></div>
+        <div class="pane"><div class="pane-title">After</div><img id="diffImgAfter"></div>
+        <div class="pane"><div class="pane-title">5× Pixel Diff</div><canvas id="diffCanvas"></canvas></div>
+      </div>
+
+      <div id="viewWipe" style="display:none;text-align:center">
+        <div id="wipeWrap" class="wipe-wrap">
+          <img id="wipeAfter">
+          <div id="wipeTop" class="wipe-top" style="clip-path:inset(0 50% 0 0)"><img id="wipeBefore"></div>
+          <div id="wipeLine" class="wipe-line" style="left:50%"></div>
+        </div><br>
+        <input id="wipeSlider" class="wipe-slider" type="range" min="0" max="100" value="50">
+        <div class="hint">Left: Before · Right: After</div>
+      </div>
+
+      <div id="viewFlip" style="display:none;text-align:center">
+        <div class="pane">
+          <div class="pane-title" id="flipTitle">Showing: Before (click image to toggle)</div>
+          <img id="flipImg" style="cursor:pointer;width:min(100%,460px)">
+        </div>
+      </div>
+
+      <div id="svgTableWrap" style="display:none;margin-top:1rem">
+        <h2>Embedded SVG Images</h2>
+        <table>
+          <thead><tr><th>Image</th><th>Before</th><th>After</th><th>Status</th></tr></thead>
+          <tbody id="diffTbody"></tbody>
+        </table>
+      </div>
+    </fieldset>
+  </div>
+
+  <footer class="hint" style="margin-top:1.5rem;font-size:.8rem">Clanked using Gemini 4 Neon.</footer>
+
+<script type="module">
+// Tab switching
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const t = btn.dataset.tab;
+    document.getElementById('tab-opt').style.display = t === 'opt' ? 'block' : 'none';
+    document.getElementById('tab-diff').style.display = t === 'diff' ? 'block' : 'none';
+  };
+});
+
+const DATA_URI_RE = /data:image\/(png|webp|jpeg|jpg|avif|gif);base64,([A-Za-z0-9+/=\s]+)/g;
+const RASTER_EXTS = new Set(['.png','.jpg','.jpeg','.webp','.bmp','.gif','.tif','.tiff']);
+
+function isAnimatedGif(bytes) {
+  if (bytes.length < 14) return false;
+  if (bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x38) return false;
+  let frames = 0;
+  for (let i = 13; i < bytes.length - 8; i++) {
+    if (bytes[i] === 0x21 && bytes[i+1] === 0xF9 && bytes[i+2] === 0x04 && bytes[i+7] === 0x00) {
+      if (++frames >= 2) return true;
+    }
+  }
+  return false;
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64.replace(/\s+/g, ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function loadImageFromBlob(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Failed to decode image/SVG')); };
+    img.src = url;
+  });
+}
+
+async function decodeBytesToImageData(bytes, mime = 'image/png') {
+  const img = await loadImageFromBlob(new Blob([bytes], { type: mime }));
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth || img.width;
+  c.height = img.naturalHeight || img.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  return ctx.getImageData(0, 0, c.width, c.height);
+}
+
+async function renderSvgToImageData(svgText, targetH = 600) {
+  const img = await loadImageFromBlob(new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' }));
+  const nw = img.naturalWidth || 600, nh = img.naturalHeight || 600;
+  const h = targetH, w = Math.max(1, Math.round((nw / nh) * h));
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  return ctx.getImageData(0, 0, w, h);
+}
+
+// Classify image as smooth (blur/glow), mono (single-color ink), or full color
+function classifyImageData(imgData) {
+  const { data, width, height } = imgData;
+  let hasAlpha = false, hfSum = 0, hfCount = 0;
+  const uniq = new Set(), rs = [], gs = [], bs = [];
+
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const i = (y * width + x) * 4;
+      const a = data[i + 3];
+      if (a < 255) hasAlpha = true;
+      if (a > 10) {
+        uniq.add(((data[i] >> 3) << 10) | ((data[i+1] >> 3) << 5) | (data[i+2] >> 3));
+        if (rs.length < 4000) { rs.push(data[i]); gs.push(data[i+1]); bs.push(data[i+2]); }
+      }
+      if (x + 2 < width) {
+        const j = i + 8;
+        const l1 = (data[i] + data[i+1] + data[i+2]) / 3;
+        const l2 = (data[j] + data[j+1] + data[j+2]) / 3;
+        hfSum += Math.abs(l1 - l2) + Math.abs(a - data[j+3]);
+        hfCount++;
+      }
+    }
+  }
+  const isMono = uniq.size > 0 && uniq.size <= 2;
+  const med = arr => { arr.sort((a,b) => a - b); return arr[arr.length >> 1] ?? 0; };
+  const monoRgb = isMono ? [med(rs), med(gs), med(bs)] : null;
+  const isSmooth = !isMono && (hfCount ? hfSum / hfCount : 0) < 2.8;
+  return { kind: isSmooth ? 'smooth' : (isMono ? 'mono' : 'color'), hasAlpha, monoRgb };
+}
+
+function calcMetrics(aData, bData) {
+  const w = aData.width, h = aData.height, n = w * h;
+  const a = aData.data, b = bData.data;
+  let mse = 0;
+  const la = new Float32Array(n), lb = new Float32Array(n);
+  for (let i = 0, p = 0; p < n; i += 4, p++) {
+    const dr = a[i] - b[i], dg = a[i+1] - b[i+1], db = a[i+2] - b[i+2];
+    mse += dr*dr + dg*dg + db*db;
+    la[p] = 0.299 * a[i] + 0.587 * a[i+1] + 0.114 * a[i+2];
+    lb[p] = 0.299 * b[i] + 0.587 * b[i+1] + 0.114 * b[i+2];
+  }
+  mse /= (n * 3);
+  const psnr = mse < 1e-10 ? 99.99 : 10 * Math.log10((255 * 255) / mse);
+
+  const C1 = (0.01 * 255) ** 2, C2 = (0.03 * 255) ** 2, bs = 8;
+  let ssimSum = 0, blocks = 0;
+  for (let y = 0; y + bs <= h; y += bs) {
+    for (let x = 0; x + bs <= w; x += bs) {
+      let ma = 0, mb = 0, va = 0, vb = 0, cov = 0;
+      const cnt = bs * bs;
+      for (let dy = 0; dy < bs; dy++) {
+        const row = (y + dy) * w + x;
+        for (let dx = 0; dx < bs; dx++) { ma += la[row + dx]; mb += lb[row + dx]; }
+      }
+      ma /= cnt; mb /= cnt;
+      for (let dy = 0; dy < bs; dy++) {
+        const row = (y + dy) * w + x;
+        for (let dx = 0; dx < bs; dx++) {
+          const da = la[row + dx] - ma, db = lb[row + dx] - mb;
+          va += da * da; vb += db * db; cov += da * db;
+        }
+      }
+      va /= cnt; vb /= cnt; cov /= cnt;
+      ssimSum += ((2 * ma * mb + C1) * (2 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
+      blocks++;
+    }
+  }
+  return { ssim: blocks ? ssimSum / blocks : 1, psnr };
+}
+
+// Flatten nested affine transforms into viewBox coordinates
+function mulMat(m1, m2) {
+  return [
+    m1[0]*m2[0] + m1[2]*m2[1], m1[1]*m2[0] + m1[3]*m2[1],
+    m1[0]*m2[2] + m1[2]*m2[3], m1[1]*m2[2] + m1[3]*m2[3],
+    m1[0]*m2[4] + m1[2]*m2[5] + m1[4], m1[1]*m2[4] + m1[3]*m2[5] + m1[5],
+  ];
+}
+
+function parseTransform(str) {
+  let m = [1, 0, 0, 1, 0, 0];
+  if (!str) return m;
+  for (const match of str.matchAll(/(\w+)\s*\(([^)]*)\)/g)) {
+    const fn = match[1];
+    const v = match[2].trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    let t = [1, 0, 0, 1, 0, 0];
+    if (fn === 'matrix' && v.length === 6) t = v;
+    else if (fn === 'translate') t = [1, 0, 0, 1, v[0] || 0, v[1] || 0];
+    else if (fn === 'scale') t = [v[0], 0, 0, v.length > 1 ? v[1] : v[0], 0, 0];
+    else if (fn === 'rotate') {
+      const a = (v[0] * Math.PI) / 180, ca = Math.cos(a), sa = Math.sin(a);
+      const cx = v[1] || 0, cy = v[2] || 0;
+      t = mulMat(mulMat([1,0,0,1,cx,cy], [ca,sa,-sa,ca,0,0]), [1,0,0,1,-cx,-cy]);
+    } else return null;
+    m = mulMat(m, t);
+  }
+  return m;
+}
+
+function fmtNum(v, p = 2) {
+  const s = v.toFixed(p).replace(/\.?0+$/, '');
+  return (s === '-0' || s === '') ? '0' : s;
+}
+
+function bakePathD(d, m, p = 2) {
+  if (/[Aa]/.test(d)) return null;
+  const toks = d.match(/[MLHVCSQTZmlhvcsqtz]|-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi);
+  if (!toks) return null;
+  const ap = (x, y) => [m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5]];
+  let i = 0, cmd = '', cx = 0, cy = 0, sx = 0, sy = 0;
+  const out = [], next = () => Number(toks[i++]);
+  while (i < toks.length) {
+    if (/^[A-Za-z]$/.test(toks[i])) {
+      cmd = toks[i++];
+      if (cmd === 'Z' || cmd === 'z') { out.push('Z'); cx = sx; cy = sy; continue; }
+    }
+    const rel = cmd === cmd.toLowerCase(), C = cmd.toUpperCase();
+    if (C === 'M' || C === 'L' || C === 'T') {
+      let x = next(), y = next();
+      if (rel) { x += cx; y += cy; }
+      const [nx, ny] = ap(x, y);
+      out.push(`${C}${fmtNum(nx, p)} ${fmtNum(ny, p)}`);
+      cx = x; cy = y;
+      if (C === 'M') { sx = x; sy = y; cmd = rel ? 'l' : 'L'; }
+    } else if (C === 'H') {
+      let x = next(); if (rel) x += cx;
+      const [nx, ny] = ap(x, cy);
+      out.push(`L${fmtNum(nx, p)} ${fmtNum(ny, p)}`); cx = x;
+    } else if (C === 'V') {
+      let y = next(); if (rel) y += cy;
+      const [nx, ny] = ap(cx, y);
+      out.push(`L${fmtNum(nx, p)} ${fmtNum(ny, p)}`); cy = y;
+    } else if (C === 'C') {
+      let x1=next(), y1=next(), x2=next(), y2=next(), x=next(), y=next();
+      if (rel) { x1+=cx; y1+=cy; x2+=cx; y2+=cy; x+=cx; y+=cy; }
+      const p1=ap(x1,y1), p2=ap(x2,y2), p3=ap(x,y);
+      out.push(`C${fmtNum(p1[0],p)} ${fmtNum(p1[1],p)} ${fmtNum(p2[0],p)} ${fmtNum(p2[1],p)} ${fmtNum(p3[0],p)} ${fmtNum(p3[1],p)}`);
+      cx = x; cy = y;
+    } else if (C === 'S' || C === 'Q') {
+      let x1=next(), y1=next(), x=next(), y=next();
+      if (rel) { x1+=cx; y1+=cy; x+=cx; y+=cy; }
+      const p1=ap(x1,y1), p2=ap(x,y);
+      out.push(`${C}${fmtNum(p1[0],p)} ${fmtNum(p1[1],p)} ${fmtNum(p2[0],p)} ${fmtNum(p2[1],p)}`);
+      cx = x; cy = y;
+    } else return null;
+  }
+  return out.join('');
+}
+
+function bakeSvgTransforms(svgText, imgCount, log) {
+  try {
+    const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    if (doc.querySelector('parsererror')) return svgText;
+    const svg = doc.documentElement;
+    let bakedCount = 0;
+
+    function walk(el, parentM) {
+      const tag = el.localName;
+      if (['defs','clipPath','mask','filter','pattern','symbol'].includes(tag)) return;
+      if (el.hasAttribute('clip-path') || el.hasAttribute('mask') || el.hasAttribute('filter')) {
+        if (parentM.some((v, idx) => Math.abs(v - [1,0,0,1,0,0][idx]) > 1e-6)) {
+          const cur = parseTransform(el.getAttribute('transform'));
+          if (cur) el.setAttribute('transform', `matrix(${mulMat(parentM, cur).map(v => fmtNum(v, 5)).join(' ')})`);
+        }
+        return;
+      }
+      const own = parseTransform(el.getAttribute('transform'));
+      if (!own) return;
+      const m = mulMat(parentM, own);
+      const isId = m.every((v, idx) => Math.abs(v - [1,0,0,1,0,0][idx]) < 1e-6);
+
+      if (tag === 'g') {
+        el.removeAttribute('transform');
+        for (const ch of [...el.children]) walk(ch, m);
+      } else if (tag === 'path' && !isId) {
+        const d = el.getAttribute('d');
+        const bd = d ? bakePathD(d, m, 2) : null;
+        if (bd) {
+          el.setAttribute('d', bd);
+          el.removeAttribute('transform');
+          const scale = Math.sqrt(Math.abs(m[0]*m[3] - m[1]*m[2]));
+          const sty = el.getAttribute('style') || '';
+          if (/stroke-width:\s*([\d.]+)/.test(sty)) {
+            el.setAttribute('style', sty.replace(/stroke-width:\s*([\d.]+)/, (_, w) => `stroke-width:${fmtNum(Number(w)*scale, 3)}`));
+          } else if (el.hasAttribute('stroke-width')) {
+            el.setAttribute('stroke-width', fmtNum(Number(el.getAttribute('stroke-width')) * scale, 3));
+          }
+          bakedCount++;
+        } else {
+          el.setAttribute('transform', `matrix(${m.map(v => fmtNum(v, 5)).join(' ')})`);
+        }
+      } else if (tag === 'rect' && !isId && Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6 && m[0] > 0 && m[3] > 0) {
+        const x = Number(el.getAttribute('x') || 0), y = Number(el.getAttribute('y') || 0);
+        const w = Number(el.getAttribute('width') || 0), h = Number(el.getAttribute('height') || 0);
+        el.setAttribute('x', fmtNum(m[0]*x + m[4], 2)); el.setAttribute('y', fmtNum(m[3]*y + m[5], 2));
+        el.setAttribute('width', fmtNum(m[0]*w, 2)); el.setAttribute('height', fmtNum(m[3]*h, 2));
+        el.removeAttribute('transform'); bakedCount++;
+      } else if ((tag === 'image' || tag === 'use') && !isId && Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6 && m[0] > 0 && m[3] > 0) {
+        const x = Number(el.getAttribute('x') || 0), y = Number(el.getAttribute('y') || 0);
+        const w = parseFloat(el.getAttribute('width') || '0'), h = parseFloat(el.getAttribute('height') || '0');
+        if (w > 0 && h > 0) {
+          el.setAttribute('x', fmtNum(m[0]*x + m[4], 3)); el.setAttribute('y', fmtNum(m[3]*y + m[5], 3));
+          el.setAttribute('width', fmtNum(m[0]*w, 3)); el.setAttribute('height', fmtNum(m[3]*h, 3));
+          el.removeAttribute('transform'); bakedCount++;
+        } else {
+          el.setAttribute('transform', `matrix(${m.map(v => fmtNum(v, 5)).join(' ')})`);
+        }
+      } else if (!isId) {
+        el.setAttribute('transform', `matrix(${m.map(v => fmtNum(v, 5)).join(' ')})`);
+      }
+    }
+
+    for (const ch of [...svg.children]) walk(ch, [1, 0, 0, 1, 0, 0]);
+    const out = new XMLSerializer().serializeToString(svg);
+    for (let i = 0; i < imgCount; i++) if (!out.includes(`@@IMG_${i}@@`)) return svgText;
+    if (bakedCount > 0) log(`Flattened transforms on ${bakedCount} element(s)`);
+    return out;
+  } catch (e) {
+    log('Transform flattening skipped (' + e.message + ')');
+    return svgText;
+  }
+}
+
+let svgoOptimize = null;
+async function minifySvgBrowser(template, targetBytes, log) {
+  try {
+    if (!svgoOptimize) {
+      const mod = await import('https://esm.sh/svgo@3.3.2/dist/svgo.browser.js');
+      svgoOptimize = mod.optimize;
+    }
+    const enc = new TextEncoder();
+    for (const prec of [2, 1]) {
+      const res = svgoOptimize(template, {
+        multipass: true,
+        floatPrecision: prec,
+        plugins: [{ name: 'preset-default', params: { overrides: { cleanupIds: false } } }],
+      });
+      if (res && res.data && res.data.includes('@@IMG_0@@')) {
+        template = res.data;
+        const len = enc.encode(template.replace(/@@IMG_\d+@@/g, '')).length;
+        log(`SVGO (precision ${prec}): markup ${len.toLocaleString()} B`);
+        if (len <= targetBytes * 0.55) break;
+      }
+    }
+  } catch (e) {
+    log('SVGO skipped (' + e.message + ')');
+  }
+  return template;
+}
+
+// Tab 1: Optimizer
+let selectedFile = null, origBlobUrl = null, candStore = {}, activeWorkers = [], cancelled = false;
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('fileInput');
+const runBtn = document.getElementById('runBtn');
+const cancelBtn = document.getElementById('cancelBtn');
+const fileLabel = document.getElementById('fileLabel');
+
+cancelBtn.onclick = () => {
+  cancelled = true;
+  activeWorkers.forEach(w => w.terminate());
+  activeWorkers = [];
+  cancelBtn.style.display = 'none';
+  runBtn.disabled = false;
+  document.getElementById('statusText').textContent = 'Cancelled.';
+  logLine('Cancelled by user.');
+};
+
+function wireDrop(el, inp, cb) {
+  el.onclick = () => inp.click();
+  el.ondragover = e => { e.preventDefault(); el.classList.add('drag'); };
+  el.ondragleave = () => el.classList.remove('drag');
+  el.ondrop = e => { e.preventDefault(); el.classList.remove('drag'); if (e.dataTransfer.files[0]) cb(e.dataTransfer.files[0]); };
+  inp.onchange = () => { if (inp.files[0]) cb(inp.files[0]); };
+}
+
+wireDrop(drop, fileInput, f => {
+  selectedFile = f;
+  fileLabel.innerHTML = `Selected: <b>${f.name}</b> (${(f.size/1000).toFixed(1)} KB)`;
+  runBtn.disabled = false;
+});
+
+function logLine(msg) {
+  const el = document.getElementById('logs');
+  el.textContent += (el.textContent ? '\n' : '') + msg;
+  el.scrollTop = el.scrollHeight;
+}
+
+runBtn.onclick = async () => {
+  if (!selectedFile) return;
+  runBtn.disabled = true;
+  cancelBtn.style.display = 'inline-block';
+  cancelled = false;
+  candStore = {};
+  document.getElementById('progressCard').style.display = 'block';
+  document.getElementById('resultsCard').style.display = 'none';
+  document.getElementById('compareBox').style.display = 'none';
+  document.getElementById('logs').textContent = '';
+  document.getElementById('progFill').style.width = '2%';
+  document.getElementById('statusText').textContent = 'Analyzing...';
+
+  try {
+    const targetBytes = Math.round(Number(document.getElementById('targetKb').value) * 1000);
+    const useWebp = document.getElementById('optWebp').checked;
+    const useAvif = document.getElementById('optAvif').checked;
+    const useJpeg = document.getElementById('optJpeg').checked;
+    const useBake = document.getElementById('optBake').checked;
+    const useSvgo = document.getElementById('optSvgo').checked;
+
+    const ext = (selectedFile.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+    const isRaster = RASTER_EXTS.has(ext);
+    let template = '', refSvg = '';
+    const imgs = [];
+
+    if (isRaster) {
+      const buf = new Uint8Array(await selectedFile.arrayBuffer());
+      if (isAnimatedGif(buf)) throw new Error('Animated GIFs are not supported. Please provide a static image.');
+      const imgData = await decodeBytesToImageData(buf, selectedFile.type || 'image/png');
+      const info = classifyImageData(imgData);
+      template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${imgData.width} ${imgData.height}"><image width="${imgData.width}" height="${imgData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
+      refSvg = template.replace('@@IMG_0@@', `data:${selectedFile.type || 'image/png'};base64,${bytesToBase64(buf)}`);
+      imgs.push({ idx: 0, imgData, origBytes: buf.length, ...info });
+    } else {
+      const svgText = await selectedFile.text();
+      refSvg = svgText;
+      const matches = [...svgText.matchAll(DATA_URI_RE)];
+      if (!matches.length) {
+        // Pure vector SVG: test SVGO precision levels, plus rasterized fallback if still over target
+        logLine('Pure vector SVG (no embedded rasters). Testing vector minification...');
+        const refData = await renderSvgToImageData(refSvg, 600);
+        if (origBlobUrl) URL.revokeObjectURL(origBlobUrl);
+        origBlobUrl = URL.createObjectURL(new Blob([refSvg], { type: 'image/svg+xml' }));
+
+        const base = useBake ? bakeSvgTransforms(svgText, 0, logLine) : svgText;
+        const enc = new TextEncoder();
+        const vecCands = [];
+
+        if (!svgoOptimize) {
+          try {
+            const mod = await import('https://esm.sh/svgo@3.3.2/dist/svgo.browser.js');
+            svgoOptimize = mod.optimize;
+          } catch {}
+        }
+
+        const precs = svgoOptimize ? [3, 2, 1, 0] : [];
+        for (const p of precs) {
+          try {
+            const res = svgoOptimize(base, {
+              multipass: true,
+              floatPrecision: p,
+              plugins: [{ name: 'preset-default', params: { overrides: { cleanupIds: false } } }],
+            });
+            if (res && res.data) {
+              const len = enc.encode(res.data).length;
+              if (len <= targetBytes) {
+                const cData = await renderSvgToImageData(res.data, 600);
+                const met = calcMetrics(cData, refData);
+                const cid = 'v' + Math.random().toString(36).slice(2, 8);
+                const rec = { id: cid, label: 'Vector (SVGO)', scale: 1, dims: 'vector', params: `precision=${p}`, bytes: len, svg: res.data, ssim: met.ssim, psnr: met.psnr };
+                vecCands.push(rec);
+                candStore[cid] = rec;
+                logLine(`Vector SVGO p=${p} -> ${len.toLocaleString()} B | SSIM ${met.ssim.toFixed(4)} | PSNR ${met.psnr.toFixed(2)} dB`);
+              } else {
+                logLine(`Vector SVGO p=${p} -> ${len.toLocaleString()} B (over target)`);
+              }
+            }
+          } catch {}
+        }
+
+        if (vecCands.length) {
+          vecCands.sort((a, b) => (b.ssim - a.ssim) || (a.bytes - b.bytes));
+          renderTable(vecCands);
+          document.getElementById('progFill').style.width = '100%';
+          document.getElementById('statusText').textContent = `Done. Best: ${vecCands[0].label} (${(vecCands[0].bytes/1000).toFixed(1)} KB, SSIM ${vecCands[0].ssim.toFixed(4)})`;
+          window.previewCand(vecCands[0].id);
+          return;
+        }
+
+        // Fallback: rasterize complex vector SVG into an SVG-wrapped raster
+        logLine('Vector markup exceeds target; rasterizing to fit...');
+        const hiData = await renderSvgToImageData(refSvg, 1200);
+        template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
+        imgs.push({ idx: 0, imgData: hiData, origBytes: enc.encode(svgText).length, ...classifyImageData(hiData) });
+      } else {
+        let idx = 0;
+        template = svgText.replace(DATA_URI_RE, () => `@@IMG_${idx++}@@`);
+        template = template.replace(/<image\b[^>]*>/g, tag => {
+          if (tag.includes('preserveAspectRatio')) return tag;
+          return tag.endsWith('/>') ? tag.slice(0, -2) + ' preserveAspectRatio="none"/>' : tag.slice(0, -1) + ' preserveAspectRatio="none">';
+        });
+        for (let i = 0; i < matches.length; i++) {
+          const fmt = matches[i][1];
+          const raw = base64ToBytes(matches[i][2]);
+          if (fmt === 'gif' && isAnimatedGif(raw)) throw new Error(`Embedded image #${i+1} is an animated GIF, which is not supported.`);
+          const imgData = await decodeBytesToImageData(raw, `image/${fmt === 'jpg' ? 'jpeg' : fmt}`);
+          imgs.push({ idx: i, imgData, origBytes: raw.length, ...classifyImageData(imgData) });
+        }
+      }
+    }
+
+    logLine(`Images: ` + imgs.map(x => `#${x.idx+1} ${x.imgData.width}x${x.imgData.height} (${x.kind})`).join(', '));
+    if (useBake && !isRaster) template = bakeSvgTransforms(template, imgs.length, logLine);
+    if (useSvgo && !isRaster) template = await minifySvgBrowser(template, targetBytes, logLine);
+
+    const markupBytes = new TextEncoder().encode(template.replace(/@@IMG_\d+@@/g, '')).length;
+    logLine(`Markup: ${markupBytes.toLocaleString()} B | Image budget: ${Math.max(0, targetBytes - markupBytes).toLocaleString()} B`);
+    if (markupBytes >= targetBytes) throw new Error(`SVG markup alone (${markupBytes.toLocaleString()} B) exceeds target.`);
+
+    const refData = await renderSvgToImageData(refSvg, 600);
+    if (origBlobUrl) URL.revokeObjectURL(origBlobUrl);
+    origBlobUrl = URL.createObjectURL(new Blob([refSvg], { type: 'image/svg+xml' }));
+
+    let smoothImgs = imgs.filter(x => x.kind === 'smooth');
+    let detailImgs = imgs.filter(x => x.kind !== 'smooth');
+    if (!detailImgs.length) { detailImgs = imgs; smoothImgs = []; }
+
+    const fixedPayloads = {};
+    for (const x of smoothImgs) {
+      const w = Math.max(1, Math.round(x.imgData.width * 0.15));
+      const h = Math.max(1, Math.round(x.imgData.height * 0.15));
+      const c = document.createElement('canvas'); c.width = x.imgData.width; c.height = x.imgData.height;
+      c.getContext('2d').putImageData(x.imgData, 0, 0);
+      const d = document.createElement('canvas'); d.width = w; d.height = h;
+      d.getContext('2d').drawImage(c, 0, 0, w, h);
+      const blob = await new Promise(r => d.toBlob(r, 'image/webp', 0.72));
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      fixedPayloads[x.idx] = { bytes, fmt: 'webp' };
+      logLine(`Smooth layer #${x.idx+1}: ${w}x${h} WebP (${bytes.length.toLocaleString()} B)`);
+    }
+
+    const tasks = [];
+    const allMono = detailImgs.every(x => x.kind === 'mono');
+    const anyAlpha = detailImgs.some(x => x.hasAlpha);
+    if (useWebp && allMono) {
+      for (const s of [0.9, 0.85, 0.8, 0.7]) tasks.push({ label: 'WebP 1-bit alpha', mode: 'mono_webp', scale: s, extra: { levels: 2 } });
+      for (const s of [0.7, 0.6, 0.5]) tasks.push({ label: 'WebP 3-level alpha', mode: 'mono_webp', scale: s, extra: { levels: 3 } });
+    }
+    if (useWebp) {
+      for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.4, 0.3, 0.25]) tasks.push({ label: 'WebP', mode: 'webp', scale: s, extra: { aq: 100 } });
+      if (anyAlpha) for (const s of [0.85, 0.7, 0.55, 0.4, 0.3]) tasks.push({ label: 'WebP (lossy alpha)', mode: 'webp', scale: s, extra: { aq: 70 } });
+    }
+    if (useAvif) for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.35]) tasks.push({ label: 'AVIF', mode: 'avif', scale: s, extra: {} });
+    if (useJpeg && !anyAlpha) for (const s of [1.0, 0.85, 0.7, 0.55, 0.4]) tasks.push({ label: 'JPEG', mode: 'jpeg', scale: s, extra: {} });
+
+    const numWorkers = Math.min(tasks.length, Math.max(1, Math.min(8, navigator.hardwareConcurrency || 4)));
+    logLine(`Testing ${tasks.length} configs across ${numWorkers} worker(s)...`);
+    document.getElementById('statusText').textContent = `Running (${numWorkers} workers)...`;
+
+    // Pre-resize once per unique scale on the main thread so each worker only receives the exact size it needs
+    const scaleCache = new Map();
+    function getScaledImgs(scale) {
+      if (!scaleCache.has(scale)) {
+        const list = detailImgs.map(x => {
+          const w = Math.max(1, Math.round(x.imgData.width * scale));
+          const h = Math.max(1, Math.round(x.imgData.height * scale));
+          if (w === x.imgData.width && h === x.imgData.height) {
+            return { idx: x.idx, width: w, height: h, monoRgb: x.monoRgb, data: x.imgData.data };
+          }
+          const src = document.createElement('canvas'); src.width = x.imgData.width; src.height = x.imgData.height;
+          src.getContext('2d').putImageData(x.imgData, 0, 0);
+          const dst = document.createElement('canvas'); dst.width = w; dst.height = h;
+          const ctx = dst.getContext('2d'); ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(src, 0, 0, w, h);
+          return { idx: x.idx, width: w, height: h, monoRgb: x.monoRgb, data: ctx.getImageData(0, 0, w, h).data };
+        });
+        scaleCache.set(scale, list);
+      }
+      // Copy only the resized buffer and transfer ownership to the worker
+      const transfer = [];
+      const imgsMsg = scaleCache.get(scale).map(item => {
+        const copy = item.data.slice().buffer;
+        transfer.push(copy);
+        return { idx: item.idx, width: item.width, height: item.height, monoRgb: item.monoRgb, rgba: copy };
+      });
+      return { imgsMsg, transfer };
+    }
+
+    const workers = [], queue = tasks.map((t, i) => ({ taskId: i, ...t })), candidates = [];
+    activeWorkers = workers;
+    let completed = 0;
+
+    await new Promise((resolve) => {
+      const dispatch = (w) => {
+        if (!w || !queue.length || cancelled) return;
+        const job = queue.shift();
+        const { imgsMsg, transfer } = getScaledImgs(job.scale);
+        w.postMessage({ type: 'task', ...job, imgs: imgsMsg }, transfer);
+      };
+      const finishOne = (w) => {
+        completed++;
+        document.getElementById('progFill').style.width = Math.round((completed / tasks.length) * 100) + '%';
+        document.getElementById('stepText').textContent = `${completed}/${tasks.length}`;
+        if (completed >= tasks.length || cancelled) {
+          workers.forEach(x => x.terminate());
+          activeWorkers = [];
+          resolve();
+        } else {
+          dispatch(w);
+        }
+      };
+      for (let i = 0; i < numWorkers; i++) {
+        const w = new Worker('./worker.js', { type: 'module' });
+        workers.push(w);
+        w.onerror = (err) => {
+          logLine(`Worker error: ${err.message || 'OOM/crash'} (continuing)`);
+          finishOne(null);
+        };
+        w.onmessage = async (e) => {
+          if (cancelled) return;
+          const m = e.data;
+          if (m.type === 'ready') {
+            dispatch(w);
+            return;
+          }
+          if (m.type === 'result') {
+            if (m.error) {
+              logLine(`Skipped ${m.label || 'task'}: ${m.error}`);
+            } else if (m.candidate) {
+              try {
+                const cData = await renderSvgToImageData(m.candidate.svg, 600);
+                const met = calcMetrics(cData, refData);
+                const cid = 'c' + Math.random().toString(36).slice(2, 8);
+                const rec = { ...m.candidate, id: cid, ssim: met.ssim, psnr: met.psnr };
+                candidates.push(rec);
+                candidates.sort((a, b) => (b.ssim - a.ssim) || (b.psnr - a.psnr) || (a.bytes - b.bytes));
+                candStore[cid] = rec;
+                renderTable(candidates);
+                logLine(`${rec.label} ${Math.round(rec.scale*100)}% (${rec.params}) -> ${rec.bytes.toLocaleString()} B | SSIM ${rec.ssim.toFixed(4)} | PSNR ${rec.psnr.toFixed(2)} dB`);
+              } catch (err) {
+                logLine(`Render failed for ${m.candidate.label} ${Math.round(m.candidate.scale*100)}%: ${err.message}`);
+              }
+            } else {
+              logLine(`${m.label || 'config'} ${m.scale ? Math.round(m.scale*100)+'%' : ''} — over target`);
+            }
+            finishOne(w);
+          }
+        };
+        w.postMessage({ type: 'init', template, targetBytes, fixedPayloads });
+      }
+    });
+
+    if (!cancelled) {
+      if (!candidates.length) {
+        document.getElementById('statusText').textContent = 'No configuration fit under target size.';
+      } else {
+        document.getElementById('statusText').textContent = `Done. Best: ${candidates[0].label} (${(candidates[0].bytes/1000).toFixed(1)} KB, SSIM ${candidates[0].ssim.toFixed(4)})`;
+        window.previewCand(candidates[0].id);
+      }
+    }
+  } catch (err) {
+    document.getElementById('statusText').textContent = 'Error: ' + err.message;
+    logLine('ERROR: ' + err.message);
+  } finally {
+    runBtn.disabled = false;
+    cancelBtn.style.display = 'none';
+  }
+};
+
+function renderTable(cands) {
+  document.getElementById('resultsCard').style.display = 'block';
+  document.getElementById('tbody').innerHTML = cands.map((c, i) => `
+    <tr id="row-${c.id}">
+      <td>${i === 0 ? '<span class="tag tag-ok">best</span>' : i + 1}</td>
+      <td>${c.label}</td>
+      <td>${c.dims} (${Math.round(c.scale*100)}%)</td>
+      <td>${c.params}</td>
+      <td>${(c.bytes/1000).toFixed(1)} KB</td>
+      <td><b>${c.ssim.toFixed(4)}</b></td>
+      <td>${c.psnr.toFixed(2)} dB</td>
+      <td>
+        <button onclick="previewCand('${c.id}')">Preview</button>
+        <button onclick="downloadCand('${c.id}')">Download</button>
+      </td>
+    </tr>`).join('');
+}
+
+window.previewCand = cid => {
+  const c = candStore[cid];
+  if (!c) return;
+  document.querySelectorAll('#tbody tr').forEach(r => r.classList.remove('selected'));
+  document.getElementById('row-' + cid)?.classList.add('selected');
+  document.getElementById('compareBox').style.display = 'grid';
+  document.getElementById('candTitle').textContent = `${c.label} @ ${Math.round(c.scale*100)}% (${(c.bytes/1000).toFixed(1)} KB)`;
+  document.getElementById('imgOrig').src = origBlobUrl;
+  document.getElementById('imgCand').src = URL.createObjectURL(new Blob([c.svg], { type: 'image/svg+xml' }));
+};
+
+window.downloadCand = cid => {
+  const c = candStore[cid];
+  if (!c) return;
+  const stem = selectedFile.name.replace(/\.[^.]+$/, '');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([c.svg], { type: 'image/svg+xml' }));
+  a.download = `${stem}-opt.svg`;
+  a.click();
+};
+
+// Tab 2: Before / After Compare (supports SVG and any raster format)
+let beforeFile = null, afterFile = null, urlBefore = null, urlAfter = null, flipState = false;
+const diffBtn = document.getElementById('diffBtn');
+
+wireDrop(document.getElementById('dropBefore'), document.getElementById('beforeInput'), f => {
+  beforeFile = f;
+  document.getElementById('beforeLabel').innerHTML = `Before: <b>${f.name}</b> (${(f.size/1000).toFixed(1)} KB)`;
+  diffBtn.disabled = !(beforeFile && afterFile);
+});
+wireDrop(document.getElementById('dropAfter'), document.getElementById('afterInput'), f => {
+  afterFile = f;
+  document.getElementById('afterLabel').innerHTML = `After: <b>${f.name}</b> (${(f.size/1000).toFixed(1)} KB)`;
+  diffBtn.disabled = !(beforeFile && afterFile);
+});
+
+function setDiffMode(mode) {
+  ['Side', 'Wipe', 'Flip'].forEach(m => {
+    document.getElementById('view' + m).style.display = m === mode ? (m === 'Side' ? 'grid' : 'block') : 'none';
+    document.getElementById('mode' + m).classList.toggle('active', m === mode);
+  });
+}
+document.getElementById('modeSide').onclick = () => setDiffMode('Side');
+document.getElementById('modeWipe').onclick = () => setDiffMode('Wipe');
+document.getElementById('modeFlip').onclick = () => setDiffMode('Flip');
+
+const wipeSlider = document.getElementById('wipeSlider');
+wipeSlider.oninput = () => {
+  const v = wipeSlider.value;
+  document.getElementById('wipeTop').style.clipPath = `inset(0 ${100 - v}% 0 0)`;
+  document.getElementById('wipeLine').style.left = v + '%';
+};
+
+document.getElementById('flipImg').onclick = () => {
+  flipState = !flipState;
+  document.getElementById('flipImg').src = flipState ? urlAfter : urlBefore;
+  document.getElementById('flipTitle').textContent = `Showing: ${flipState ? 'After' : 'Before'} (click image to toggle)`;
+};
+
+function normalizeSvgSize(svgText, w, h) {
+  return svgText.replace(/<svg\b([^>]*)>/, (_, attrs) => {
+    const clean = attrs.replace(/\s+(?:width|height)="[^"]*"/g, '');
+    return `<svg${clean} width="${w}" height="${h}">`;
+  });
+}
+
+async function renderFileToImageData(file, targetH = 600) {
+  let nw = 0, nh = 0, blob = file;
+  if (file.name.toLowerCase().endsWith('.svg')) {
+    const txt = await file.text();
+    const vb = txt.match(/viewBox="([^"]+)"/);
+    if (vb) {
+      const p = vb[1].trim().split(/[\s,]+/).map(Number);
+      if (p.length === 4 && p[2] > 0 && p[3] > 0) {
+        nw = p[2]; nh = p[3];
+        blob = new Blob([normalizeSvgSize(txt, nw, nh)], { type: 'image/svg+xml;charset=utf-8' });
+      }
+    }
+  }
+  const img = await loadImageFromBlob(blob);
+  if (!nw || !nh) { nw = img.naturalWidth || 600; nh = img.naturalHeight || 600; }
+  const h = targetH, w = Math.max(1, Math.round((nw / nh) * h));
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  return { imgData: ctx.getImageData(0, 0, w, h), natW: Math.round(nw), natH: Math.round(nh), blob };
+}
+
+async function inspectSvg(text) {
+  const vb = (text.match(/viewBox="([^"]+)"/) || [,'(none)'])[1];
+  const imgs = [];
+  for (const m of text.matchAll(DATA_URI_RE)) {
+    const fmt = m[1], b64 = m[2].replace(/\s+/g, ''), raw = base64ToBytes(b64);
+    const idata = await decodeBytesToImageData(raw, `image/${fmt === 'jpg' ? 'jpeg' : fmt}`);
+    imgs.push({ fmt, bytes: raw.length, w: idata.width, h: idata.height, b64 });
+  }
+  return { vb, imgs };
+}
+
+diffBtn.onclick = async () => {
+  const isSvg1 = beforeFile.name.toLowerCase().endsWith('.svg');
+  const isSvg2 = afterFile.name.toLowerCase().endsWith('.svg');
+
+  const f1 = await renderFileToImageData(beforeFile, 600);
+  const f2 = await renderFileToImageData(afterFile, 600);
+  const r1 = f1.imgData, r2 = f2.imgData;
+
+  // Match dimensions for pixel comparison if aspect ratios differ slightly
+  let r2Aligned = r2;
+  if (r1.width !== r2.width || r1.height !== r2.height) {
+    const c = document.createElement('canvas'); c.width = r1.width; c.height = r1.height;
+    const tmp = document.createElement('canvas'); tmp.width = r2.width; tmp.height = r2.height;
+    tmp.getContext('2d').putImageData(r2, 0, 0);
+    c.getContext('2d').drawImage(tmp, 0, 0, r1.width, r1.height);
+    r2Aligned = c.getContext('2d').getImageData(0, 0, r1.width, r1.height);
+  }
+  const met = calcMetrics(r1, r2Aligned);
+
+  const dc = document.getElementById('diffCanvas');
+  dc.width = r1.width; dc.height = r1.height;
+  const dctx = dc.getContext('2d');
+  const diffImg = dctx.createImageData(r1.width, r1.height);
+  let diffPx = 0;
+  for (let i = 0; i < r1.data.length; i += 4) {
+    const d = Math.max(Math.abs(r1.data[i]-r2Aligned.data[i]), Math.abs(r1.data[i+1]-r2Aligned.data[i+1]), Math.abs(r1.data[i+2]-r2Aligned.data[i+2]));
+    if (d > 5) diffPx++;
+    const v = Math.min(255, d * 5);
+    diffImg.data[i] = v; diffImg.data[i+1] = Math.round(v * 0.25); diffImg.data[i+2] = Math.round(v * 0.6); diffImg.data[i+3] = 255;
+  }
+  dctx.putImageData(diffImg, 0, 0);
+  const diffPct = ((diffPx / (r1.width * r1.height)) * 100).toFixed(1);
+
+  if (urlBefore) URL.revokeObjectURL(urlBefore);
+  if (urlAfter) URL.revokeObjectURL(urlAfter);
+  urlBefore = URL.createObjectURL(f1.blob);
+  urlAfter = URL.createObjectURL(f2.blob);
+
+  document.getElementById('wipeWrap').style.aspectRatio = `${f1.natW} / ${f1.natH}`;
+  document.getElementById('flipImg').style.aspectRatio = `${f1.natW} / ${f1.natH}`;
+  document.getElementById('diffImgBefore').src = urlBefore;
+  document.getElementById('diffImgAfter').src = urlAfter;
+  document.getElementById('wipeBefore').src = urlBefore;
+  document.getElementById('wipeAfter').src = urlAfter;
+  flipState = false;
+  document.getElementById('flipImg').src = urlBefore;
+  document.getElementById('flipTitle').textContent = 'Showing: Before (click image to toggle)';
+
+  const sizeDelta = afterFile.size - beforeFile.size;
+  let summary =
+    `Size: ${(beforeFile.size/1000).toFixed(1)} KB → ${(afterFile.size/1000).toFixed(1)} KB (${sizeDelta >= 0 ? '+' : ''}${(sizeDelta/1000).toFixed(1)} KB) · ` +
+    `Dimensions: ${f1.natW}×${f1.natH} → ${f2.natW}×${f2.natH} · ` +
+    `SSIM: <b>${met.ssim.toFixed(4)}</b> · PSNR: <b>${met.psnr.toFixed(2)} dB</b> · Changed pixels: ${diffPct}%`;
+
+  const svgWrap = document.getElementById('svgTableWrap');
+  if (isSvg1 && isSvg2) {
+    const a = await inspectSvg(await beforeFile.text());
+    const b = await inspectSvg(await afterFile.text());
+    summary += ` · viewBox: <code>${a.vb}</code> → <code>${b.vb}</code>`;
+    const n = Math.max(a.imgs.length, b.imgs.length), rows = [];
+    for (let i = 0; i < n; i++) {
+      const x = a.imgs[i], y = b.imgs[i];
+      let status = '';
+      if (!x) status = '<span class="tag tag-warn">added</span>';
+      else if (!y) status = '<span class="tag tag-bad">removed</span>';
+      else if (x.b64 === y.b64) status = '<span class="tag tag-ok">identical</span>';
+      else if (x.w !== y.w || x.h !== y.h) status = `<span class="tag tag-bad">rescaled (${x.w}×${x.h} → ${y.w}×${y.h})</span>`;
+      else if (x.fmt !== y.fmt) status = `<span class="tag tag-warn">re-encoded (${x.fmt} → ${y.fmt})</span>`;
+      else status = '<span class="tag tag-warn">modified</span>';
+      rows.push(`<tr>
+        <td>#${i+1}</td>
+        <td>${x ? `${x.fmt.toUpperCase()} ${x.w}×${x.h} (${(x.bytes/1000).toFixed(1)} KB)` : '—'}</td>
+        <td>${y ? `${y.fmt.toUpperCase()} ${y.w}×${y.h} (${(y.bytes/1000).toFixed(1)} KB)` : '—'}</td>
+        <td>${status}</td>
+      </tr>`);
+    }
+    document.getElementById('diffTbody').innerHTML = rows.join('');
+    svgWrap.style.display = n > 0 ? 'block' : 'none';
+  } else {
+    svgWrap.style.display = 'none';
+  }
+
+  document.getElementById('diffSummary').innerHTML = summary;
+  document.getElementById('diffResults').style.display = 'block';
+};
+</script>
+</body>
+</html>
