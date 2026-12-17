@@ -335,16 +335,16 @@ async function selectiveRasterizeSvg(svgText, targetBytes, log, startIdx = 0) {
       .map(el => ({ el, bytes: enc.encode(ser.serializeToString(el)).length }))
       .sort((a, b) => b.bytes - a.bytes);
 
-    // Pick heaviest elements until remaining vector markup is <= 45% of target (max 3 elements)
+    // Pick heaviest elements until remaining vector markup is <= 45% of target (max 6 elements)
     const picked = [];
     let remaining = totalBytes;
     for (const item of ranked) {
-      if (picked.length >= 3 || remaining <= targetBytes * 0.45) break;
+      if (picked.length >= 6 || remaining <= targetBytes * 0.45) break;
       if (item.bytes < 2000) break;
       picked.push(item);
       remaining -= item.bytes;
     }
-    if (!picked.length || remaining > targetBytes * 0.65) return null;
+    if (!picked.length || remaining > targetBytes * 0.80) return null;
 
     const defsHtml = [...liveSvg.children]
       .filter(el => el.localName === 'defs' || el.localName === 'style')
@@ -756,6 +756,7 @@ runBtn.onclick = async () => {
         }
 
         const precs = svgoOptimize ? [3, 2, 1, 0] : [];
+        let smallestVecSvg = base, smallestVecLen = enc.encode(base).length;
         for (const p of precs) {
           try {
             const res = svgoOptimize(base, {
@@ -765,6 +766,7 @@ runBtn.onclick = async () => {
             });
             if (res && res.data) {
               const len = enc.encode(res.data).length;
+              if (p >= 1 && len < smallestVecLen) { smallestVecSvg = res.data; smallestVecLen = len; }
               if (len <= targetBytes) {
                 const cData = await renderSvgToImageData(res.data, 600);
                 const met = calcMetrics(cData, refData);
@@ -791,7 +793,7 @@ runBtn.onclick = async () => {
 
         // Fallback: try selectively rasterizing only the heaviest vector element(s); full raster only if needed
         logLine('Vector markup exceeds target; attempting selective rasterization of heaviest elements...');
-        const sel = await selectiveRasterizeSvg(base, targetBytes, logLine);
+        const sel = await selectiveRasterizeSvg(smallestVecSvg, targetBytes, logLine);
         const warnEl = document.getElementById('rasterWarn');
         if (sel) {
           template = sel.template;
