@@ -59,6 +59,7 @@
   .tag-ok { border-color: #4a9; color: #164; background: #eefaf4; }
   .tag-warn { border-color: #c93; color: #740; background: #fef8ea; }
   .tag-bad { border-color: #c55; color: #811; background: #fdeeee; }
+  .warn-box { border: 1px solid #c93; background: #fef8ea; color: #740; padding: .5rem .7rem; margin: 0 0 .7rem; font-size: .88rem; }
   .previews { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1rem; }
   .previews-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: .8rem; margin-top: 1rem; }
   .pane { text-align: center; }
@@ -136,6 +137,7 @@
 
     <fieldset id="resultsCard" style="display:none">
       <legend>Results (Pareto-optimal, ranked by SSIM)</legend>
+      <div id="rasterWarn" class="warn-box" style="display:none"></div>
       <p id="sweetSpotNote" class="hint" style="margin:0 0 .5rem;display:none"></p>
       <canvas id="rdChart" width="760" height="150" style="width:100%;max-width:760px;height:auto;border:1px solid #ddd;margin-bottom:.6rem;display:none"></canvas>
       <div class="table-wrap">
@@ -283,6 +285,110 @@ async function decodeBytesToImageData(bytes, mime = 'image/png') {
   const ctx = c.getContext('2d');
   ctx.drawImage(img, 0, 0);
   return ctx.getImageData(0, 0, c.width, c.height);
+}
+
+async function renderSvgTransparent(svgText, w, h) {
+  const img = await loadImageFromBlob(new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' }));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w));
+  c.height = Math.max(1, Math.round(h));
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  return ctx.getImageData(0, 0, c.width, c.height);
+}
+
+// Selectively rasterize only the heaviest vector element(s) so the rest stays crisp vector
+async function selectiveRasterizeSvg(svgText, targetBytes, log) {
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  if (doc.querySelector('parsererror')) return null;
+  const svg = doc.documentElement;
+  const ser = new XMLSerializer();
+  const enc = new TextEncoder();
+
+  // Mount off-screen so getBBox() computes accurate local coordinates
+  const host = document.createElement('div');
+  host.style.cssText = 'position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;';
+  const liveSvg = document.importNode(svg, true);
+  const vb = (liveSvg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+    liveSvg.setAttribute('width', vb[2]);
+    liveSvg.setAttribute('height', vb[3]);
+  }
+  host.appendChild(liveSvg);
+  document.body.appendChild(host);
+
+  try {
+    const SKIP = new Set(['defs', 'style', 'title', 'desc', 'metadata', 'namedview']);
+    const drawableOf = (parent) => [...parent.children].filter(el => !SKIP.has(el.localName));
+
+    // Drill through single wrapper <g> layers (common in Affinity/Illustrator exports)
+    let container = liveSvg;
+    let children = drawableOf(container);
+    while (children.length === 1 && children[0].localName === 'g') {
+      container = children[0];
+      children = drawableOf(container);
+    }
+    if (children.length <= 1) return null;
+
+    const totalBytes = enc.encode(ser.serializeToString(liveSvg)).length;
+    const ranked = children
+      .map(el => ({ el, bytes: enc.encode(ser.serializeToString(el)).length }))
+      .sort((a, b) => b.bytes - a.bytes);
+
+    // Pick heaviest elements until remaining vector markup is <= 45% of target (max 3 elements)
+    const picked = [];
+    let remaining = totalBytes;
+    for (const item of ranked) {
+      if (picked.length >= 3 || remaining <= targetBytes * 0.45) break;
+      if (item.bytes < 2000) break;
+      picked.push(item);
+      remaining -= item.bytes;
+    }
+    if (!picked.length || remaining > targetBytes * 0.65) return null;
+
+    const defsHtml = [...liveSvg.children]
+      .filter(el => el.localName === 'defs' || el.localName === 'style')
+      .map(el => ser.serializeToString(el))
+      .join('');
+
+    liveSvg.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+    const imgs = [];
+    let imgIdx = 0;
+
+    for (const item of picked) {
+      let bb;
+      try { bb = item.el.getBBox(); } catch { continue; }
+      if (!bb || bb.width <= 0 || bb.height <= 0) continue;
+      const pad = Math.max(2, Math.min(bb.width, bb.height) * 0.01);
+      const bx = bb.x - pad, by = bb.y - pad, bw = bb.width + pad * 2, bh = bb.height + pad * 2;
+      const scale = Math.min(1200 / Math.max(bw, bh), 2);
+      const pxW = Math.max(1, Math.round(bw * scale));
+      const pxH = Math.max(1, Math.round(bh * scale));
+
+      const soloSvg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="${bx} ${by} ${bw} ${bh}" width="${pxW}" height="${pxH}">${defsHtml}${ser.serializeToString(item.el)}</svg>`;
+      const imgData = await renderSvgTransparent(soloSvg, pxW, pxH);
+      const imgEl = document.createElementNS('http://www.w3.org/2000/svg', 'image');
+      imgEl.setAttribute('x', bx.toFixed(2));
+      imgEl.setAttribute('y', by.toFixed(2));
+      imgEl.setAttribute('width', bw.toFixed(2));
+      imgEl.setAttribute('height', bh.toFixed(2));
+      imgEl.setAttribute('preserveAspectRatio', 'none');
+      imgEl.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', `@@IMG_${imgIdx}@@`);
+      item.el.replaceWith(imgEl);
+      imgs.push({ idx: imgIdx, imgData, origBytes: item.bytes, ...classifyImageData(imgData) });
+      log(`Rasterized heavy element #${imgIdx + 1} (${(item.bytes/1000).toFixed(1)} KB vector → ${pxW}×${pxH} raster)`);
+      imgIdx++;
+    }
+    if (!imgs.length) return null;
+    return {
+      template: ser.serializeToString(liveSvg),
+      imgs,
+      rasterizedCount: imgs.length,
+      totalCount: children.length,
+    };
+  } finally {
+    host.remove();
+  }
 }
 
 async function renderSvgToImageData(svgText, targetH = 600) {
@@ -600,6 +706,7 @@ runBtn.onclick = async () => {
   candStore = {};
   document.getElementById('progressCard').style.display = 'block';
   document.getElementById('resultsCard').style.display = 'none';
+  document.getElementById('rasterWarn').style.display = 'none';
   document.getElementById('compareBox').style.display = 'none';
   document.getElementById('logs').textContent = '';
   document.getElementById('progFill').style.width = '2%';
@@ -682,11 +789,23 @@ runBtn.onclick = async () => {
           return;
         }
 
-        // Fallback: rasterize complex vector SVG into an SVG-wrapped raster
-        logLine('Vector markup exceeds target; rasterizing to fit...');
-        const hiData = await renderSvgToImageData(refSvg, 1200);
-        template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
-        imgs.push({ idx: 0, imgData: hiData, origBytes: enc.encode(svgText).length, ...classifyImageData(hiData) });
+        // Fallback: try selectively rasterizing only the heaviest vector element(s); full raster only if needed
+        logLine('Vector markup exceeds target; attempting selective rasterization of heaviest elements...');
+        const sel = await selectiveRasterizeSvg(base, targetBytes, logLine);
+        const warnEl = document.getElementById('rasterWarn');
+        if (sel) {
+          template = sel.template;
+          imgs.push(...sel.imgs);
+          warnEl.innerHTML = `<b>Warning:</b> Pure vector output exceeded the target size, so ${sel.rasterizedCount} of ${sel.totalCount} heaviest element(s) were rasterized while keeping the rest vector. If this is not desired, simplify your design in a vector editor.`;
+          warnEl.style.display = 'block';
+        } else {
+          logLine('Could not isolate heavy elements; rasterizing full SVG to fit...');
+          const hiData = await renderSvgToImageData(refSvg, 1200);
+          template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
+          imgs.push({ idx: 0, imgData: hiData, origBytes: enc.encode(svgText).length, ...classifyImageData(hiData) });
+          warnEl.innerHTML = `<b>Warning:</b> Pure vector output exceeded the target size and could not be split selectively, so the SVG was rasterized to fit. If this is not desired, simplify your design in a vector editor.`;
+          warnEl.style.display = 'block';
+        }
       } else {
         let idx = 0;
         template = svgText.replace(DATA_URI_RE, () => `@@IMG_${idx++}@@`);
