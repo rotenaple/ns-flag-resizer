@@ -136,9 +136,12 @@
     </fieldset>
 
     <fieldset id="resultsCard" style="display:none">
-      <legend>Results (Pareto-optimal, ranked by SSIM)</legend>
+      <legend>Results (ranked by SSIM)</legend>
       <div id="rasterWarn" class="warn-box" style="display:none"></div>
-      <p id="sweetSpotNote" class="hint" style="margin:0 0 .5rem;display:none"></p>
+      <div class="row" style="justify-content:space-between;margin-bottom:.4rem">
+        <p id="sweetSpotNote" class="hint" style="margin:0;display:none"></p>
+        <label class="hint" style="margin-left:auto"><input id="optParetoOnly" type="checkbox"> Pareto-optimal only (<span id="paretoCount"></span>)</label>
+      </div>
       <canvas id="rdChart" width="760" height="150" style="width:100%;max-width:760px;height:auto;border:1px solid #ddd;margin-bottom:.6rem;display:none"></canvas>
       <div class="table-wrap">
         <table>
@@ -683,7 +686,7 @@ if (IS_MOBILE) {
   document.getElementById('optAvif').checked = false;
   document.getElementById('avifMobileWarn').style.display = 'inline';
 }
-let selectedFile = null, origBlobUrl = null, candStore = {}, activeWorkers = [], cancelled = false;
+let selectedFile = null, origBlobUrl = null, candStore = {}, lastCandidates = [], activeWorkers = [], cancelled = false;
 const drop = document.getElementById('drop');
 const fileInput = document.getElementById('fileInput');
 const runBtn = document.getElementById('runBtn');
@@ -1104,11 +1107,18 @@ function renderRdChart(cands, frontier, best, sweetSpot) {
   }
 }
 
+document.getElementById('optParetoOnly').onchange = () => {
+  if (lastCandidates.length) renderTable(lastCandidates);
+};
+
 function renderTable(cands) {
+  lastCandidates = cands;
   document.getElementById('resultsCard').style.display = 'block';
   const { frontier, sweetSpot } = analyzeTradeoff(cands);
-  const shown = [...frontier].reverse(); // highest SSIM first
-  const best = shown[0];
+  const paretoOnly = document.getElementById('optParetoOnly').checked;
+  document.getElementById('paretoCount').textContent = `${frontier.length} of ${cands.length}`;
+  const shown = paretoOnly ? [...frontier].reverse() : cands;
+  const best = cands[0];
   renderRdChart(cands, frontier, best, sweetSpot);
 
   const note = document.getElementById('sweetSpotNote');
