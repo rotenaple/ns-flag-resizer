@@ -392,8 +392,17 @@ async function selectiveRasterizeSvg(svgText, targetBytes, log, startIdx = 0) {
 }
 
 async function renderSvgToImageData(svgText, targetH = 600) {
-  const img = await loadImageFromBlob(new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' }));
-  const nw = img.naturalWidth || 600, nh = img.naturalHeight || 600;
+  let nw = 0, nh = 0, srcText = svgText;
+  const vb = svgText.match(/viewBox="([^"]+)"/);
+  if (vb) {
+    const p = vb[1].trim().split(/[\s,]+/).map(Number);
+    if (p.length === 4 && p[2] > 0 && p[3] > 0) {
+      nw = p[2]; nh = p[3];
+      srcText = normalizeSvgSize(svgText, nw, nh);
+    }
+  }
+  const img = await loadImageFromBlob(new Blob([srcText], { type: 'image/svg+xml;charset=utf-8' }));
+  if (!nw || !nh) { nw = img.naturalWidth || 600; nh = img.naturalHeight || 600; }
   const h = targetH, w = Math.max(1, Math.round((nw / nh) * h));
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
