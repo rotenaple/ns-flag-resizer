@@ -351,6 +351,16 @@ async function selectiveRasterizeSvg(svgText, targetBytes, log, startIdx = 0) {
       .map(el => ser.serializeToString(el))
       .join('');
 
+    // Collect ancestor <g> presentation attributes (excluding transform/id) so isolated renders keep inherited fill/stroke/opacity
+    let wrapOpen = '', wrapClose = '';
+    for (let anc = container; anc && anc !== liveSvg; anc = anc.parentElement) {
+      const attrs = [...anc.attributes]
+        .filter(a => a.name !== 'transform' && a.name !== 'id')
+        .map(a => `${a.name}="${a.value.replace(/"/g, '&quot;')}"`)
+        .join(' ');
+      if (attrs) { wrapOpen = `<g ${attrs}>` + wrapOpen; wrapClose += '</g>'; }
+    }
+
     liveSvg.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
     const imgs = [];
     let imgIdx = startIdx;
@@ -365,7 +375,7 @@ async function selectiveRasterizeSvg(svgText, targetBytes, log, startIdx = 0) {
       const pxW = Math.max(1, Math.round(bw * scale));
       const pxH = Math.max(1, Math.round(bh * scale));
 
-      const soloSvg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="${bx} ${by} ${bw} ${bh}" width="${pxW}" height="${pxH}">${defsHtml}${ser.serializeToString(item.el)}</svg>`;
+      const soloSvg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="${bx} ${by} ${bw} ${bh}" width="${pxW}" height="${pxH}">${defsHtml}${wrapOpen}${ser.serializeToString(item.el)}${wrapClose}</svg>`;
       const imgData = await renderSvgTransparent(soloSvg, pxW, pxH);
       const imgEl = document.createElementNS('http://www.w3.org/2000/svg', 'image');
       imgEl.setAttribute('x', bx.toFixed(2));
@@ -573,8 +583,10 @@ function bakeSvgTransforms(svgText, imgCount, log) {
     function walk(el, parentM) {
       const tag = el.localName;
       if (['defs','clipPath','mask','filter','pattern','symbol'].includes(tag)) return;
-      const hasUrlPaint = /url\(#/.test((el.getAttribute('fill') || '') + (el.getAttribute('stroke') || '') + (el.getAttribute('style') || ''));
-      if (el.hasAttribute('clip-path') || el.hasAttribute('mask') || el.hasAttribute('filter') || hasUrlPaint) {
+      const styAttr = el.getAttribute('style') || '';
+      const hasUrlPaint = /url\(#/.test((el.getAttribute('fill') || '') + (el.getAttribute('stroke') || '') + styAttr);
+      const hasDash = el.hasAttribute('stroke-dasharray') || /stroke-dasharray\s*:/.test(styAttr);
+      if (el.hasAttribute('clip-path') || el.hasAttribute('mask') || el.hasAttribute('filter') || hasUrlPaint || hasDash) {
         if (parentM.some((v, idx) => Math.abs(v - [1,0,0,1,0,0][idx]) > 1e-6)) {
           const cur = parseTransform(el.getAttribute('transform'));
           if (cur) el.setAttribute('transform', `matrix(${mulMat(parentM, cur).map(v => fmtNum(v, 5)).join(' ')})`);
