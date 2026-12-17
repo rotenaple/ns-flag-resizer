@@ -16,7 +16,7 @@
   h1 { margin: 0; font-size: 1.5rem; }
   h2 { margin: 0 0 .4rem; font-size: 1rem; }
   p { margin: .45rem 0 .9rem; }
-  fieldset { margin: 1rem 0; padding: .65rem .85rem .85rem; border: 1px solid #bbb; }
+  fieldset { margin: 1rem 0; padding: .65rem .85rem .85rem; border: 1px solid #bbb; min-width: 0; }
   legend { font-weight: 600; padding: 0 .3rem; }
   input, select, button { font: inherit; }
   input[type="file"] { max-width: 100%; }
@@ -50,11 +50,12 @@
     overflow: auto;
     white-space: pre-wrap;
   }
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: .9rem; }
   th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #ddd; }
   th { color: #555; font-weight: 600; }
   tr.selected { background: #f2f5ff; }
-  .tag { font-size: .78rem; padding: .1rem .35rem; border: 1px solid #bbb; background: #f4f4f4; }
+  .tag { font-size: .78rem; padding: .1rem .35rem; border: 1px solid #bbb; background: #f4f4f4; white-space: nowrap; }
   .tag-ok { border-color: #4a9; color: #164; background: #eefaf4; }
   .tag-warn { border-color: #c93; color: #740; background: #fef8ea; }
   .tag-bad { border-color: #c55; color: #811; background: #fdeeee; }
@@ -110,7 +111,7 @@
       <div class="row">
         <label>Target (KB) <input id="targetKb" type="number" value="150" min="10" max="5000"></label>
         <label><input id="optWebp" type="checkbox" checked> WebP</label>
-        <label><input id="optAvif" type="checkbox" checked> AVIF</label>
+        <label><input id="optAvif" type="checkbox" checked> AVIF<span id="avifMobileWarn" class="hint" style="display:none"> (slow on mobile)</span></label>
         <label><input id="optJpeg" type="checkbox"> JPEG</label>
         <label><input id="optBake" type="checkbox" checked title="Flattens nested transforms into viewBox coordinates"> Flatten transforms</label>
         <label><input id="optSvgo" type="checkbox" checked> Minify SVG</label>
@@ -137,17 +138,19 @@
       <legend>Results (Pareto-optimal, ranked by SSIM)</legend>
       <p id="sweetSpotNote" class="hint" style="margin:0 0 .5rem;display:none"></p>
       <canvas id="rdChart" width="760" height="150" style="width:100%;max-width:760px;height:auto;border:1px solid #ddd;margin-bottom:.6rem;display:none"></canvas>
-      <table>
-        <thead>
-          <tr>
-            <th>#</th><th>Method</th><th>Resolution</th><th>Params</th><th>Size</th>
-            <th title="Structural Similarity Index (0-1, higher = closer)">SSIM</th>
-            <th title="Peak Signal-to-Noise Ratio in dB (higher = lower error)">PSNR</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody id="tbody"></tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th><th>Method</th><th>Resolution</th><th>Params</th><th>Size</th>
+              <th title="Structural Similarity Index (0-1, higher = closer)">SSIM</th>
+              <th title="Peak Signal-to-Noise Ratio in dB (higher = lower error)">PSNR</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
       <div id="compareBox" class="previews" style="display:none">
         <div class="pane"><div class="pane-title">Original</div><img id="imgOrig"></div>
         <div class="pane"><div class="pane-title" id="candTitle">Candidate</div><img id="imgCand"></div>
@@ -208,10 +211,12 @@
 
       <div id="svgTableWrap" style="display:none;margin-top:1rem">
         <h2>Embedded SVG Images</h2>
-        <table>
-          <thead><tr><th>Image</th><th>Before</th><th>After</th><th>Status</th></tr></thead>
-          <tbody id="diffTbody"></tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Image</th><th>Before</th><th>After</th><th>Status</th></tr></thead>
+            <tbody id="diffTbody"></tbody>
+          </table>
+        </div>
       </div>
     </fieldset>
   </div>
@@ -545,6 +550,11 @@ async function minifySvgBrowser(template, targetBytes, log) {
 }
 
 // Tab 1: Optimizer
+const IS_MOBILE = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+if (IS_MOBILE) {
+  document.getElementById('optAvif').checked = false;
+  document.getElementById('avifMobileWarn').style.display = 'inline';
+}
 let selectedFile = null, origBlobUrl = null, candStore = {}, activeWorkers = [], cancelled = false;
 const drop = document.getElementById('drop');
 const fileInput = document.getElementById('fileInput');
@@ -738,7 +748,9 @@ runBtn.onclick = async () => {
     if (useAvif) for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.35]) tasks.push({ label: 'AVIF', mode: 'avif', scale: s, extra: {} });
     if (useJpeg && !anyAlpha) for (const s of [1.0, 0.85, 0.7, 0.55, 0.4]) tasks.push({ label: 'JPEG', mode: 'jpeg', scale: s, extra: {} });
 
-    const numWorkers = Math.min(tasks.length, Math.max(1, Math.min(8, navigator.hardwareConcurrency || 4)));
+    const isMobile = IS_MOBILE;
+    const maxWorkers = isMobile ? 2 : 8;
+    const numWorkers = Math.min(tasks.length, Math.max(1, Math.min(maxWorkers, navigator.hardwareConcurrency || 4)));
     logLine(`Testing ${tasks.length} configs across ${numWorkers} worker(s)...`);
     document.getElementById('statusText').textContent = `Running (${numWorkers} workers)...`;
 
@@ -834,7 +846,7 @@ runBtn.onclick = async () => {
             finishOne(w);
           }
         };
-        w.postMessage({ type: 'init', template, targetBytes, fixedPayloads });
+        w.postMessage({ type: 'init', template, targetBytes, fixedPayloads, isMobile });
       }
     });
 

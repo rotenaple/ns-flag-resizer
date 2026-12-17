@@ -3,6 +3,7 @@
 
 let webpEncode = null;
 let avifEncode = null;
+let avifError = null;
 
 async function loadWebp() {
   if (webpEncode !== null) return webpEncode;
@@ -20,7 +21,8 @@ async function loadAvif() {
   try {
     const mod = await import('https://esm.sh/@jsquash/avif@1.3.0');
     avifEncode = mod.encode;
-  } catch {
+  } catch (err) {
+    avifError = err?.message || String(err);
     avifEncode = false;
   }
   return avifEncode;
@@ -96,8 +98,11 @@ async function encodeWebp(imgData, quality, alphaQuality = 100, lossless = false
 
 async function encodeAvif(imgData, quality) {
   const enc = await loadAvif();
-  if (!enc) return null;
-  const buf = await enc(imgData, { cqLevel: Math.round(63 - (quality / 100) * 63), speed: 6 });
+  if (!enc) throw new Error('AVIF encoder failed to load: ' + (avifError || 'unavailable'));
+  const buf = await enc(imgData, {
+    cqLevel: Math.round(63 - (quality / 100) * 63),
+    speed: STATE?.isMobile ? 8 : 6,
+  });
   return new Uint8Array(buf);
 }
 
@@ -124,6 +129,7 @@ self.onmessage = async (e) => {
       template: msg.template,
       targetBytes: msg.targetBytes,
       fixedPayloads: msg.fixedPayloads,
+      isMobile: !!msg.isMobile,
     };
     self.postMessage({ type: 'ready' });
     return;
