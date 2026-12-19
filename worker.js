@@ -1,9 +1,12 @@
-// Web Worker for parallel image resizing, quantization, and WebP/AVIF/JPEG encoding.
+// Web Worker for parallel image resizing, quantization, and WebP/AVIF/JPEG/PNG encoding.
 // Loaded as an ES module: new Worker('./worker.js', { type: 'module' })
 
 let webpEncode = null;
 let avifEncode = null;
 let avifError = null;
+let upngEncode = null;
+
+const PNG_PALETTE_STEPS = [2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
 
 async function loadWebp() {
   if (webpEncode !== null) return webpEncode;
@@ -26,6 +29,18 @@ async function loadAvif() {
     avifEncode = false;
   }
   return avifEncode;
+}
+
+async function loadUpng() {
+  if (upngEncode !== null) return upngEncode;
+  try {
+    const mod = await import('https://esm.sh/upng-js@2.1.0');
+    const enc = mod.encode || mod.default?.encode;
+    upngEncode = typeof enc === 'function' ? enc : false;
+  } catch {
+    upngEncode = false;
+  }
+  return upngEncode;
 }
 
 function bytesToBase64(bytes) {
@@ -111,6 +126,20 @@ async function encodeJpeg(imgData, quality) {
   return encodeCanvasBlob(imgData, 'image/jpeg', quality);
 }
 
+async function encodePng(imgData, cnum = 0) {
+  const enc = await loadUpng();
+  if (enc) {
+    const buf = imgData.data.buffer.slice(
+      imgData.data.byteOffset,
+      imgData.data.byteOffset + imgData.data.byteLength
+    );
+    return new Uint8Array(enc([buf], imgData.width, imgData.height, cnum));
+  }
+  // Fallback to native OffscreenCanvas PNG (lossless only)
+  if (cnum > 0) return null;
+  return encodeCanvasBlob(imgData, 'image/png', 100);
+}
+
 // Worker state initialized once per job
 let STATE = null;
 
@@ -146,20 +175,74 @@ self.onmessage = async (e) => {
 
       const kept = [];
 
-      if (mode === 'mono_webp') {
+      if (mode === 'mono_webp' || mode === 'mono_png') {
         const pl = { ...STATE.fixedPayloads };
         let ok = true;
         for (const d of imgs) {
           const qImg = quantizeMonoAlpha(resized[d.idx], d.monoRgb, extra.levels);
-          const bytes = await encodeWebp(qImg, 100, 100, true);
+          const bytes = mode === 'mono_png'
+            ? await encodePng(qImg, 0)
+            : await encodeWebp(qImg, 100, 100, true);
           if (!bytes) { ok = false; break; }
-          pl[d.idx] = { bytes, fmt: 'webp' };
+          pl[d.idx] = { bytes, fmt: mode === 'mono_png' ? 'png' : 'webp' };
         }
         if (ok) {
           const svg = assemble(pl);
           const len = encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
             kept.push({ params: `lossless N=${extra.levels}`, bytes: len, svg });
+          }
+        }
+      } else if (mode === 'png') {
+        let losslessBytes = Infinity;
+        {
+          const pl = { ...STATE.fixedPayloads };
+          let ok = true;
+          for (const d of imgs) {
+            const bytes = await encodePng(resized[d.idx], 0);
+            if (!bytes) { ok = false; break; }
+            pl[d.idx] = { bytes, fmt: 'png' };
+          }
+          if (ok) {
+            const svg = assemble(pl);
+            const len = encoder.encode(svg).length;
+            if (len <= STATE.targetBytes) {
+              losslessBytes = len;
+              kept.push({ bytes: len, params: 'lossless', svg });
+            }
+          }
+        }
+        if (await loadUpng()) {
+          // Binary search palette size; keep well-spaced smaller fitting points to map diminishing returns
+          let lo = 0, hi = PNG_PALETTE_STEPS.length - 1;
+          const fitPoints = [];
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const cnum = PNG_PALETTE_STEPS[mid];
+            const pl = { ...STATE.fixedPayloads };
+            let ok = true;
+            for (const d of imgs) {
+              const bytes = await encodePng(resized[d.idx], cnum);
+              if (!bytes) { ok = false; break; }
+              pl[d.idx] = { bytes, fmt: 'png' };
+            }
+            if (!ok) break;
+            const svg = assemble(pl);
+            const len = encoder.encode(svg).length;
+            if (len <= STATE.targetBytes) {
+              fitPoints.push({ bytes: len, params: `${cnum} colors`, svg });
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          fitPoints.sort((a, b) => b.bytes - a.bytes);
+          let lastBytes = losslessBytes;
+          for (const p of fitPoints) {
+            if (!kept.length || p.bytes <= lastBytes * 0.8) {
+              kept.push(p);
+              lastBytes = p.bytes;
+            }
           }
         }
       } else {

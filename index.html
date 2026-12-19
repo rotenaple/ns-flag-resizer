@@ -114,13 +114,14 @@
         <label><input id="optWebp" type="checkbox" checked> WebP</label>
         <label><input id="optAvif" type="checkbox" checked> AVIF<span id="avifMobileWarn" class="hint" style="display:none"> (slow on mobile)</span></label>
         <label><input id="optJpeg" type="checkbox"> JPEG</label>
+        <label><input id="optPng" type="checkbox" checked> PNG</label>
         <label><input id="optBake" type="checkbox" checked title="Flattens nested transforms into viewBox coordinates"> Flatten transforms</label>
         <label><input id="optSvgo" type="checkbox" checked> Minify SVG</label>
         <button id="runBtn" disabled>Optimize</button>
         <button id="cancelBtn" style="display:none">Cancel</button>
       </div>
       <p class="hint" style="margin-bottom:0">
-        <b>SSIM</b> (0–1, higher is closer): structural similarity to the original (0.98+ virtually identical, 0.90–0.95 very close).
+        <b>SSIM</b> (0–1, higher is closer): color-aware structural similarity to the original (0.98+ virtually identical, 0.90–0.95 very close; penalizes color shifts and worst 5% of blocks).
         <b>PSNR</b> (dB, higher is lower pixel error): 30+ dB is good, 40+ dB near-lossless.
       </p>
     </fieldset>
@@ -148,7 +149,7 @@
           <thead>
             <tr>
               <th>#</th><th>Method</th><th>Resolution</th><th>Params</th><th>Size</th>
-              <th title="Structural Similarity Index (0-1, higher = closer)">SSIM</th>
+              <th title="Color-aware Structural Similarity Index (0-1, higher = closer; penalizes color shifts and worst 5% of blocks)">SSIM</th>
               <th title="Peak Signal-to-Noise Ratio in dB (higher = lower error)">PSNR</th>
               <th></th>
             </tr>
@@ -472,16 +473,28 @@ function calcMetrics(aData, bData) {
   const psnr = mse < 1e-10 ? 99.99 : 10 * Math.log10((255 * 255) / mse);
 
   const C1 = (0.01 * 255) ** 2, C2 = (0.03 * 255) ** 2, bs = 8;
+  const cols = Math.floor(w / bs), rows = Math.floor(h / bs);
+  const totalBlocks = cols * rows;
+  if (!totalBlocks) return { ssim: 1, psnr };
+  const blockScores = new Float32Array(totalBlocks);
   let ssimSum = 0, blocks = 0;
   for (let y = 0; y + bs <= h; y += bs) {
     for (let x = 0; x + bs <= w; x += bs) {
-      let ma = 0, mb = 0, va = 0, vb = 0, cov = 0;
+      let ma = 0, mb = 0, va = 0, vb = 0, cov = 0, cErr = 0;
       const cnt = bs * bs;
       for (let dy = 0; dy < bs; dy++) {
         const row = (y + dy) * w + x;
-        for (let dx = 0; dx < bs; dx++) { ma += la[row + dx]; mb += lb[row + dx]; }
+        for (let dx = 0; dx < bs; dx++) {
+          const p = row + dx;
+          ma += la[p]; mb += lb[p];
+          const i = p * 4;
+          const dr = a[i] - b[i], dg = a[i+1] - b[i+1], db = a[i+2] - b[i+2];
+          const dcb = -0.1687 * dr - 0.3313 * dg + 0.5 * db;
+          const dcr = 0.5 * dr - 0.4187 * dg - 0.0813 * db;
+          cErr += Math.sqrt(dcb * dcb + dcr * dcr);
+        }
       }
-      ma /= cnt; mb /= cnt;
+      ma /= cnt; mb /= cnt; cErr /= cnt;
       for (let dy = 0; dy < bs; dy++) {
         const row = (y + dy) * w + x;
         for (let dx = 0; dx < bs; dx++) {
@@ -490,11 +503,20 @@ function calcMetrics(aData, bData) {
         }
       }
       va /= cnt; vb /= cnt; cov /= cnt;
-      ssimSum += ((2 * ma * mb + C1) * (2 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
-      blocks++;
+      const ys = ((2 * ma * mb + C1) * (2 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
+      const cs = 1 / (1 + (cErr / 36) ** 2);
+      const score = ys >= 0 ? ys * cs : ys;
+      blockScores[blocks++] = score;
+      ssimSum += score;
     }
   }
-  return { ssim: blocks ? ssimSum / blocks : 1, psnr };
+  const mean = ssimSum / blocks;
+  blockScores.sort();
+  const tailN = Math.max(1, Math.floor(blocks * 0.05));
+  let tailSum = 0;
+  for (let i = 0; i < tailN; i++) tailSum += blockScores[i];
+  const tail = tailSum / tailN;
+  return { ssim: 0.85 * mean + 0.15 * tail, psnr };
 }
 
 // Flatten nested affine transforms into viewBox coordinates
@@ -627,10 +649,12 @@ function bakeSvgTransforms(svgText, imgCount, log) {
         el.setAttribute('x', fmtNum(m[0]*x + m[4], 2)); el.setAttribute('y', fmtNum(m[3]*y + m[5], 2));
         el.setAttribute('width', fmtNum(m[0]*w, 2)); el.setAttribute('height', fmtNum(m[3]*h, 2));
         el.removeAttribute('transform'); bakedCount++;
-      } else if ((tag === 'image' || tag === 'use') && !isId && Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6 && m[0] > 0 && m[3] > 0) {
-        const x = Number(el.getAttribute('x') || 0), y = Number(el.getAttribute('y') || 0);
-        const w = parseFloat(el.getAttribute('width') || '0'), h = parseFloat(el.getAttribute('height') || '0');
-        if (w > 0 && h > 0) {
+      } else if (tag === 'image' && !isId && Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6 && m[0] > 0 && m[3] > 0) {
+        const xAttr = (el.getAttribute('x') || '0').trim(), yAttr = (el.getAttribute('y') || '0').trim();
+        const wAttr = (el.getAttribute('width') || '').trim(), hAttr = (el.getAttribute('height') || '').trim();
+        const numUnit = /^-?(?:\d+\.?\d*|\.\d+)(?:px)?$/i;
+        const x = parseFloat(xAttr), y = parseFloat(yAttr), w = parseFloat(wAttr), h = parseFloat(hAttr);
+        if (numUnit.test(xAttr) && numUnit.test(yAttr) && numUnit.test(wAttr) && numUnit.test(hAttr) && w > 0 && h > 0) {
           el.setAttribute('x', fmtNum(m[0]*x + m[4], 3)); el.setAttribute('y', fmtNum(m[3]*y + m[5], 3));
           el.setAttribute('width', fmtNum(m[0]*w, 3)); el.setAttribute('height', fmtNum(m[3]*h, 3));
           el.removeAttribute('transform'); bakedCount++;
@@ -742,6 +766,7 @@ runBtn.onclick = async () => {
     const useWebp = document.getElementById('optWebp').checked;
     const useAvif = document.getElementById('optAvif').checked;
     const useJpeg = document.getElementById('optJpeg').checked;
+    const usePng = document.getElementById('optPng').checked;
     const useBake = document.getElementById('optBake').checked;
     const useSvgo = document.getElementById('optSvgo').checked;
 
@@ -847,6 +872,19 @@ runBtn.onclick = async () => {
           const imgData = await decodeBytesToImageData(raw, `image/${fmt === 'jpg' ? 'jpeg' : fmt}`);
           imgs.push({ idx: i, imgData, origBytes: raw.length, ...classifyImageData(imgData) });
         }
+        // Preserve original display box when an embedded <image> lacks explicit width/height
+        template = template.replace(/<image\b[^>]*>/g, tag => {
+          const m = tag.match(/@@IMG_(\d+)@@/);
+          if (!m) return tag;
+          const info = imgs[Number(m[1])];
+          if (!info) return tag;
+          const sty = (tag.match(/\bstyle\s*=\s*"([^"]*)"/i) || [, ''])[1];
+          let add = '';
+          if (!/\bwidth\s*=/i.test(tag) && !/(?:^|;)\s*width\s*:/i.test(sty)) add += ` width="${info.imgData.width}"`;
+          if (!/\bheight\s*=/i.test(tag) && !/(?:^|;)\s*height\s*:/i.test(sty)) add += ` height="${info.imgData.height}"`;
+          if (!add) return tag;
+          return tag.endsWith('/>') ? tag.slice(0, -2) + add + '/>' : tag.slice(0, -1) + add + '>';
+        });
       }
     }
 
@@ -914,6 +952,13 @@ runBtn.onclick = async () => {
     }
     if (useAvif) for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.35]) tasks.push({ label: 'AVIF', mode: 'avif', scale: s, extra: {} });
     if (useJpeg && !anyAlpha) for (const s of [1.0, 0.85, 0.7, 0.55, 0.4]) tasks.push({ label: 'JPEG', mode: 'jpeg', scale: s, extra: {} });
+    if (usePng && allMono) {
+      for (const s of [0.9, 0.85, 0.8, 0.7]) tasks.push({ label: 'PNG 1-bit alpha', mode: 'mono_png', scale: s, extra: { levels: 2 } });
+      for (const s of [0.7, 0.6, 0.5]) tasks.push({ label: 'PNG 3-level alpha', mode: 'mono_png', scale: s, extra: { levels: 3 } });
+    }
+    if (usePng) {
+      for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.4, 0.3, 0.25]) tasks.push({ label: 'PNG', mode: 'png', scale: s, extra: {} });
+    }
 
     const isMobile = IS_MOBILE;
     const maxWorkers = isMobile ? 2 : 8;
