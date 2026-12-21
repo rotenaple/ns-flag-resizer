@@ -88,6 +88,22 @@ function quantizeMonoAlpha(imgData, rgb, levels) {
   return out;
 }
 
+// Encode only the alpha matte as an opaque grayscale image; an SVG filter
+// recolours it to the constant ink colour and turns the luminance into alpha.
+function alphaToMaskImageData(imgData) {
+  const out = new ImageData(new Uint8ClampedArray(imgData.data.length), imgData.width, imgData.height);
+  const src = imgData.data;
+  const dst = out.data;
+  for (let i = 0; i < src.length; i += 4) {
+    const a = src[i + 3];
+    dst[i] = a;
+    dst[i + 1] = a;
+    dst[i + 2] = a;
+    dst[i + 3] = 255;
+  }
+  return out;
+}
+
 async function encodeCanvasBlob(imgData, mime, quality) {
   const c = new OffscreenCanvas(imgData.width, imgData.height);
   c.getContext('2d').putImageData(imgData, 0, 0);
@@ -143,8 +159,8 @@ async function encodePng(imgData, cnum = 0) {
 // Worker state initialized once per job
 let STATE = null;
 
-function assemble(payloads) {
-  let s = STATE.template;
+function assemble(payloads, template = STATE.template) {
+  let s = template;
   for (const [idx, { bytes, fmt }] of Object.entries(payloads)) {
     s = s.replace(`@@IMG_${idx}@@`, makeDataUri(bytes, fmt));
   }
@@ -156,6 +172,7 @@ self.onmessage = async (e) => {
   if (msg.type === 'init') {
     STATE = {
       template: msg.template,
+      matteTemplate: msg.matteTemplate || msg.template,
       targetBytes: msg.targetBytes,
       fixedPayloads: msg.fixedPayloads,
       isMobile: !!msg.isMobile,
@@ -191,6 +208,43 @@ self.onmessage = async (e) => {
           const len = encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
             kept.push({ params: `lossless N=${extra.levels}`, bytes: len, svg });
+          }
+        }
+      } else if (mode === 'mono_mask_webp' || mode === 'mono_mask_png') {
+        const usePngPalette = mode === 'mono_mask_png';
+        let lo = usePngPalette ? 0 : 1;
+        let hi = usePngPalette ? PNG_PALETTE_STEPS.length - 1 : 98;
+        const fitPoints = [];
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const q = mid, cnum = PNG_PALETTE_STEPS[mid];
+          const pl = { ...STATE.fixedPayloads };
+          let ok = true;
+          for (const d of imgs) {
+            const mask = alphaToMaskImageData(resized[d.idx]);
+            const bytes = usePngPalette
+              ? await encodePng(mask, cnum)
+              : await encodeWebp(mask, q, 100, false);
+            if (!bytes) { ok = false; break; }
+            pl[d.idx] = { bytes, fmt: usePngPalette ? 'png' : 'webp' };
+          }
+          if (!ok) break;
+          const svg = assemble(pl, STATE.matteTemplate);
+          const len = encoder.encode(svg).length;
+          if (len <= STATE.targetBytes) {
+            const params = usePngPalette ? `${cnum} alpha shades` : `q=${q}`;
+            fitPoints.push({ bytes: len, params, svg });
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        fitPoints.sort((a, b) => b.bytes - a.bytes);
+        let lastBytes = Infinity;
+        for (const p of fitPoints) {
+          if (!kept.length || p.bytes <= lastBytes * 0.8) {
+            kept.push(p);
+            lastBytes = p.bytes;
           }
         }
       } else if (mode === 'png') {
