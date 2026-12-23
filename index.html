@@ -38,6 +38,22 @@
   }
   .drop.drag { border-color: #222; background: #f0f0f0; }
   .hint { color: #555; font-size: .88rem; }
+  label[title]::after {
+    content: "?";
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.05em;
+    height: 1.05em;
+    margin-left: .2em;
+    border: 1px solid #999;
+    border-radius: 50%;
+    color: #666;
+    font-size: .68em;
+    line-height: 1;
+    vertical-align: middle;
+    cursor: help;
+  }
   .prog-bar { height: 6px; background: #e6e6e6; margin: .5rem 0; }
   .prog-fill { height: 100%; background: #222; width: 0%; transition: width .15s; }
   .logs {
@@ -111,12 +127,14 @@
       </div>
       <div class="row">
         <label>Target (KB) <input id="targetKb" type="number" value="150" min="10" max="5000"></label>
-        <label><input id="optWebp" type="checkbox" checked> WebP</label>
-        <label><input id="optAvif" type="checkbox" checked> AVIF<span id="avifMobileWarn" class="hint" style="display:none"> (slow on mobile)</span></label>
+        <label title="Output image will be an SVG file even if the input is a raster image"><input id="optWebp" type="checkbox" checked> WebP</label>
+        <label title="Output image will be an SVG file even if the input is a raster image"><input id="optAvif" type="checkbox" checked> AVIF<span id="avifMobileWarn" class="hint" style="display:none"> (slow on mobile)</span></label>
         <label><input id="optJpeg" type="checkbox"> JPEG</label>
         <label><input id="optPng" type="checkbox" checked> PNG</label>
+        <label title="Output image will be an SVG file even if the input is a raster image"><input id="optPngSvg" type="checkbox" checked> PNG</label>
         <label><input id="optBake" type="checkbox" checked title="Flattens nested transforms into viewBox coordinates"> Flatten transforms</label>
         <label><input id="optSvgo" type="checkbox" checked> Minify SVG</label>
+        <label><input id="optCull" type="checkbox" checked title="Removes path anchors and subpaths that are invisible or completely obscured by other elements"> Cull hidden anchors</label>
         <button id="runBtn" disabled>Optimize</button>
         <button id="cancelBtn" style="display:none">Cancel</button>
       </div>
@@ -748,6 +766,705 @@ async function minifySvgBrowser(template, targetBytes, log) {
   return template;
 }
 
+// --- Hidden vector path anchor culling -------------------------------------
+// Paths, subpaths, and individual path anchors that render identically after
+// removal are invisible in the current composition (hidden, clipped, off-canvas,
+// or covered by later elements). We verify each removal by rasterizing the whole
+// SVG on a transparent canvas, so fill rules, masks, filters, blend modes,
+// strokes, transforms and stacking order are all handled by the browser itself.
+// Whole paths/subpaths require a match within 1/255 channel rounding. Individual
+// anchors are first located against a per-path visibility mask (so anchors under
+// overlapping opaque elements are targeted) and verified with a slightly wider
+// antialias tolerance only on pixels where the path was strongly visible.
+// Removals are sequential so redundant stacked copies never get removed together.
+
+function fmtPathCoord(n) {
+  if (!Number.isFinite(n)) return '0';
+  const r = Math.round(n * 1e9) / 1e9;
+  return String(Object.is(r, -0) ? 0 : r);
+}
+
+// Split path data into its M/m-rooted subpaths while preserving the original
+// command text. All commands are validated (including compact arc flags), and
+// the absolute start point of every subpath is computed so a relative m can be
+// rewritten safely if its preceding subpath is removed.
+function parsePathSubpaths(d) {
+  if (typeof d !== 'string' || !d.trim()) return null;
+  const len = d.length;
+  let pos = 0, cx = 0, cy = 0, sx = 0, sy = 0;
+  let current = null, firstCommand = false;
+  let prevCubic = null, prevQuad = null;
+  const subpaths = [];
+  const VALID = 'MmLlHhVvCcSsQqTtAaZz';
+  const isSep = c => c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f' || c === ',';
+  const skipSep = () => { while (pos < len && isSep(d[pos])) pos++; };
+  const NUM_RE = /[+-]?(?:\d*\.\d+|\d+\.?)(?:[eE][+-]?\d+)?/y;
+  const readNumber = () => {
+    skipSep();
+    NUM_RE.lastIndex = pos;
+    const m = NUM_RE.exec(d);
+    if (!m) return null;
+    pos = NUM_RE.lastIndex;
+    const v = Number(m[0]);
+    return Number.isFinite(v) ? v : null;
+  };
+  const readFlag = () => {
+    skipSep();
+    if (pos >= len) return null;
+    const c = d[pos];
+    if (c === '0' || c === '1') { pos++; return c === '1' ? 1 : 0; }
+    return null;
+  };
+  const readNums = n => {
+    const vals = new Array(n);
+    for (let k = 0; k < n; k++) {
+      const v = readNumber();
+      if (v === null) return null;
+      vals[k] = v;
+    }
+    return vals;
+  };
+
+  while (true) {
+    skipSep();
+    if (pos >= len) break;
+    const c = d[pos];
+    if (!/[A-Za-z]/.test(c) || !VALID.includes(c)) return null;
+    if (!firstCommand && c !== 'M' && c !== 'm') return null;
+    const cmd = c;
+    const cmdPos = pos++;
+    if (cmd === 'Z' || cmd === 'z') {
+      if (!current) return null;
+      current.closed = true;
+      cx = sx; cy = sy;
+      prevCubic = null; prevQuad = null;
+      continue;
+    }
+    if (!current && !(cmd === 'M' || cmd === 'm')) return null;
+    if (current && current.closed && cmd !== 'M' && cmd !== 'm') current.complex = true;
+    const rel = cmd === cmd.toLowerCase();
+    let effective = cmd.toUpperCase();
+    let groups = 0;
+    let implicitM = false;
+    while (true) {
+      skipSep();
+      if (pos >= len || /[A-Za-z]/.test(d[pos])) break;
+      let seg = null;
+      if (effective === 'M') {
+        const vals = readNums(2);
+        if (!vals) return null;
+        const ax = rel ? cx + vals[0] : vals[0];
+        const ay = rel ? cy + vals[1] : vals[1];
+        if (current) current.end = cmdPos;
+        current = {
+          start: cmdPos, end: len, relativeM: rel,
+          absX: ax, absY: ay,
+          firstPairEnd: pos, mPairs: 1, mCommandEnd: pos,
+          anchors: 1, segments: [], closed: false, complex: false,
+        };
+        subpaths.push(current);
+        cx = sx = ax; cy = sy = ay;
+        prevCubic = null; prevQuad = null;
+        firstCommand = true;
+        groups++;
+        effective = 'L';
+        implicitM = true;
+        continue;
+      } else if (effective === 'A') {
+        // Arc flags are single characters and may be packed without separators
+        // (e.g. "a1 1 0 011 1"), so they cannot be read as ordinary numbers.
+        const rx = readNumber(), ry = readNumber(), rot = readNumber();
+        if (rx === null || ry === null || rot === null) return null;
+        const laf = readFlag(), sf = readFlag();
+        if (laf === null || sf === null) return null;
+        const x = readNumber(), y = readNumber();
+        if (x === null || y === null) return null;
+        const ex = rel ? cx + x : x, ey = rel ? cy + y : y;
+        seg = { type: 'A', rx, ry, rot, laf, sf, x: ex, y: ey };
+        cx = ex; cy = ey;
+        prevCubic = null; prevQuad = null;
+      } else if (effective === 'C' || effective === 'S') {
+        const cubic = effective === 'C';
+        const vals = readNums(cubic ? 6 : 4);
+        if (!vals) return null;
+        let c1x, c1y, c2x, c2y, ex, ey;
+        if (cubic) {
+          c1x = rel ? cx + vals[0] : vals[0];
+          c1y = rel ? cy + vals[1] : vals[1];
+          c2x = rel ? cx + vals[2] : vals[2];
+          c2y = rel ? cy + vals[3] : vals[3];
+          ex = rel ? cx + vals[4] : vals[4];
+          ey = rel ? cy + vals[5] : vals[5];
+        } else {
+          c1x = prevCubic ? 2 * cx - prevCubic.x : cx;
+          c1y = prevCubic ? 2 * cy - prevCubic.y : cy;
+          c2x = rel ? cx + vals[0] : vals[0];
+          c2y = rel ? cy + vals[1] : vals[1];
+          ex = rel ? cx + vals[2] : vals[2];
+          ey = rel ? cy + vals[3] : vals[3];
+        }
+        seg = { type: 'C', c1x, c1y, c2x, c2y, x: ex, y: ey };
+        cx = ex; cy = ey;
+        prevCubic = { x: c2x, y: c2y };
+        prevQuad = null;
+      } else if (effective === 'Q' || effective === 'T') {
+        const quad = effective === 'Q';
+        const vals = readNums(quad ? 4 : 2);
+        if (!vals) return null;
+        let qx, qy, ex, ey;
+        if (quad) {
+          qx = rel ? cx + vals[0] : vals[0];
+          qy = rel ? cy + vals[1] : vals[1];
+          ex = rel ? cx + vals[2] : vals[2];
+          ey = rel ? cy + vals[3] : vals[3];
+        } else {
+          qx = prevQuad ? 2 * cx - prevQuad.x : cx;
+          qy = prevQuad ? 2 * cy - prevQuad.y : cy;
+          ex = rel ? cx + vals[0] : vals[0];
+          ey = rel ? cy + vals[1] : vals[1];
+        }
+        seg = { type: 'Q', cx: qx, cy: qy, x: ex, y: ey };
+        cx = ex; cy = ey;
+        prevQuad = { x: qx, y: qy };
+        prevCubic = null;
+      } else {
+        // L, H, V (including implicit linetos after M/m)
+        const n = effective === 'H' || effective === 'V' ? 1 : 2;
+        const vals = readNums(n);
+        if (!vals) return null;
+        let ex, ey;
+        if (effective === 'H') {
+          ex = rel ? cx + vals[0] : vals[0];
+          ey = cy;
+        } else if (effective === 'V') {
+          ex = cx;
+          ey = rel ? cy + vals[0] : vals[0];
+        } else {
+          ex = rel ? cx + vals[0] : vals[0];
+          ey = rel ? cy + vals[1] : vals[1];
+        }
+        seg = { type: 'L', x: ex, y: ey };
+        cx = ex; cy = ey;
+        prevCubic = null; prevQuad = null;
+      }
+      if (!current || !seg) return null;
+      current.segments.push(seg);
+      current.anchors++;
+      groups++;
+      if (implicitM) {
+        current.mPairs++;
+        current.mCommandEnd = pos;
+      }
+    }
+    if (groups === 0) return null;
+  }
+  if (!subpaths.length) return null;
+  return subpaths;
+}
+
+function anchorPoint(sp, idx) {
+  if (idx === 0) return { x: sp.absX, y: sp.absY };
+  const seg = sp.segments[idx - 1];
+  return seg ? { x: seg.x, y: seg.y } : null;
+}
+
+function fmtPathSegment(seg) {
+  if (seg.type === 'L') return `L${fmtPathCoord(seg.x)} ${fmtPathCoord(seg.y)}`;
+  if (seg.type === 'C') {
+    return `C${fmtPathCoord(seg.c1x)} ${fmtPathCoord(seg.c1y)} ${fmtPathCoord(seg.c2x)} ${fmtPathCoord(seg.c2y)} ${fmtPathCoord(seg.x)} ${fmtPathCoord(seg.y)}`;
+  }
+  if (seg.type === 'Q') {
+    return `Q${fmtPathCoord(seg.cx)} ${fmtPathCoord(seg.cy)} ${fmtPathCoord(seg.x)} ${fmtPathCoord(seg.y)}`;
+  }
+  if (seg.type === 'A') {
+    return `A${fmtPathCoord(seg.rx)} ${fmtPathCoord(seg.ry)} ${fmtPathCoord(seg.rot)} ${seg.laf} ${seg.sf} ${fmtPathCoord(seg.x)} ${fmtPathCoord(seg.y)}`;
+  }
+  return '';
+}
+
+// Serialize a subpath with an arbitrary subset of its anchors kept. Runs of
+// removed anchors collapse to a straight shortcut between the surviving anchors.
+function serializeSubpathAnchors(sp, active) {
+  const n = sp.segments.length;
+  let first = -1;
+  for (let i = 0; i <= n; i++) if (active[i]) { first = i; break; }
+  if (first < 0) return '';
+  const p0 = anchorPoint(sp, first);
+  let out = `M${fmtPathCoord(p0.x)} ${fmtPathCoord(p0.y)}`;
+  let i = first;
+  while (true) {
+    let j = -1;
+    for (let k = i + 1; k <= n; k++) if (active[k]) { j = k; break; }
+    if (j < 0) break;
+    if (j === i + 1) out += fmtPathSegment(sp.segments[i]);
+    else {
+      const pj = anchorPoint(sp, j);
+      out += `L${fmtPathCoord(pj.x)} ${fmtPathCoord(pj.y)}`;
+    }
+    i = j;
+  }
+  if (sp.closed) out += 'Z';
+  return out;
+}
+
+function rawSubpathPart(d, subpaths, active, i) {
+  const sp = subpaths[i];
+  let part = d.slice(sp.start, sp.end);
+  // A relative m depends on the previous current point. If its immediate
+  // predecessor was removed (or its end moved because a final anchor was
+  // trimmed), rewrite just the m command to an absolute M.
+  if (sp.relativeM && i > 0) {
+    let prevCurrentSame = active[i - 1];
+    if (prevCurrentSame) {
+      const prev = subpaths[i - 1];
+      if (prev.anchorActive) {
+        // A closed subpath ends back at its start; an open one ends at its final anchor.
+        prevCurrentSame = prev.closed && !prev.complex
+          ? !!prev.anchorActive[0]
+          : !!prev.anchorActive[prev.segments.length];
+      }
+    }
+    if (!prevCurrentSame) {
+      const absM = `M${fmtPathCoord(sp.absX)} ${fmtPathCoord(sp.absY)}`;
+      if (sp.mPairs > 1) {
+        // Extra coordinate pairs after m are implicit relative linetos; keep them
+        // relative by re-emitting them under an explicit l command.
+        const implicit = d.slice(sp.firstPairEnd, sp.mCommandEnd).replace(/^[\s,]+/, '');
+        const after = d.slice(sp.mCommandEnd, sp.end);
+        part = `${absM} l ${implicit}${after}`;
+      } else {
+        const after = d.slice(sp.firstPairEnd, sp.end);
+        part = `${absM}${after}`;
+      }
+    }
+  }
+  return part;
+}
+
+function buildPathDataFromActive(d, subpaths, active) {
+  let out = '';
+  for (let i = 0; i < subpaths.length; i++) {
+    if (active[i]) out += rawSubpathPart(d, subpaths, active, i);
+  }
+  return out;
+}
+
+function getVectorRenderSize(svgRoot, maxDim = 1024) {
+  const vb = (svgRoot.getAttribute('viewBox') || '').trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  let nw = 0, nh = 0;
+  if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) {
+    nw = vb[2]; nh = vb[3];
+  } else {
+    const parseLen = s => {
+      const m = String(s || '').trim().match(/^([+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(?:px)?$/i);
+      return m ? Number(m[1]) : 0;
+    };
+    nw = parseLen(svgRoot.getAttribute('width'));
+    nh = parseLen(svgRoot.getAttribute('height'));
+    if (!(nw > 0 && nh > 0)) { nw = 300; nh = 150; }
+  }
+  const scale = maxDim / Math.max(nw, nh);
+  return { w: Math.max(1, Math.round(nw * scale)), h: Math.max(1, Math.round(nh * scale)) };
+}
+
+function imageDataPixelsEqual(a, b) {
+  if (!a || !b || a.width !== b.width || a.height !== b.height) return false;
+  const pa = a.data, pb = b.data;
+  for (let i = 0; i < pa.length; i += 4) {
+    const aa = pa[i + 3], ba = pb[i + 3];
+    // Ignore RGB noise in fully transparent pixels. A 1/255 channel tolerance
+    // absorbs tiny antialias rounding differences when sibling path contours are
+    // re-tessellated by Skia; real coverage changes exceed this.
+    if (aa === 0 && ba === 0) continue;
+    const delta = Math.max(
+      Math.abs(pa[i] - pb[i]),
+      Math.abs(pa[i + 1] - pb[i + 1]),
+      Math.abs(pa[i + 2] - pb[i + 2]),
+      Math.abs(aa - ba)
+    );
+    if (delta > 1) return false;
+  }
+  return true;
+}
+
+function createPathAnchorLocator(doc, w, h) {
+  try {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-99999px;top:0;pointer-events:none;';
+    const live = document.importNode(doc.documentElement, true);
+    if (!live.getAttribute('viewBox')) {
+      const uw = parseFloat(live.getAttribute('width'));
+      const uh = parseFloat(live.getAttribute('height'));
+      const vw = Number.isFinite(uw) && uw > 0 ? uw : 300;
+      const vh = Number.isFinite(uh) && uh > 0 ? uh : 150;
+      live.setAttribute('viewBox', `0 0 ${vw} ${vh}`);
+    }
+    live.setAttribute('width', String(w));
+    live.setAttribute('height', String(h));
+    live.style.width = `${w}px`;
+    live.style.height = `${h}px`;
+    live.style.maxWidth = 'none';
+    live.style.maxHeight = 'none';
+    host.appendChild(live);
+    document.body.appendChild(host);
+    const rect = live.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) { host.remove(); return null; }
+    const livePaths = [];
+    const visit = node => {
+      if (!node || node.nodeType !== 1) return;
+      if (node.localName === 'path') livePaths.push(node);
+      for (const child of node.children || []) visit(child);
+    };
+    visit(live);
+    const svgPoint = live.createSVGPoint();
+    return {
+      locate(ordinal, x, y) {
+        const el = livePaths[ordinal];
+        if (!el) return null;
+        const m = el.getScreenCTM();
+        if (!m) return null;
+        svgPoint.x = x;
+        svgPoint.y = y;
+        const p = svgPoint.matrixTransform(m);
+        return { x: p.x - rect.left, y: p.y - rect.top };
+      },
+      cleanup() { try { host.remove(); } catch {} },
+    };
+  } catch { return null; }
+}
+
+function maskBit(mask, p) {
+  return (mask[p >> 3] >> (p & 7)) & 1;
+}
+
+function buildPathVisibilityMask(ref, variant) {
+  if (!ref || !variant || ref.width !== variant.width || ref.height !== variant.height) return null;
+  const pa = ref.data, pb = variant.data;
+  const n = ref.width * ref.height;
+  const visible = new Uint8Array((n + 7) >> 3);
+  const strong = new Uint8Array((n + 7) >> 3);
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const aa = pa[i + 3], ba = pb[i + 3];
+    if (aa === 0 && ba === 0) continue;
+    const delta = Math.max(
+      Math.abs(pa[i] - pb[i]),
+      Math.abs(pa[i + 1] - pb[i + 1]),
+      Math.abs(pa[i + 2] - pb[i + 2]),
+      Math.abs(aa - ba)
+    );
+    if (delta > 1) visible[p >> 3] |= 1 << (p & 7);
+    // Strong contribution: clearly visible path pixels, as opposed to faint
+    // antialias edges or content seen through a mostly-opaque cover.
+    if (delta > 16) strong[p >> 3] |= 1 << (p & 7);
+  }
+  return { visible, strong };
+}
+
+function imageDataPixelsEqualForAnchors(a, b, visibleMask) {
+  if (!a || !b || a.width !== b.width || a.height !== b.height) return false;
+  const pa = a.data, pb = b.data;
+  for (let p = 0, i = 0; i < pa.length; p++, i += 4) {
+    const aa = pa[i + 3], ba = pb[i + 3];
+    if (aa === 0 && ba === 0) continue;
+    const delta = Math.max(
+      Math.abs(pa[i] - pb[i]),
+      Math.abs(pa[i + 1] - pb[i + 1]),
+      Math.abs(pa[i + 2] - pb[i + 2]),
+      Math.abs(aa - ba)
+    );
+    if (delta <= 1) continue;
+    // Removing an anchor can slightly re-tessellate surviving stroke edges in
+    // visible areas; allow small antialias differences only where this path was
+    // already visibly contributing, while hidden/background pixels stay strict.
+    if (delta <= 16 && visibleMask && maskBit(visibleMask, p)) continue;
+    return false;
+  }
+  return true;
+}
+
+async function cullHiddenVectorDetails(svgText, log, options = {}) {
+  if (typeof svgText !== 'string' || !svgText.trim()) return svgText;
+  // Static render-diff cannot account for scripted or animated visibility changes.
+  if (/<script\b|<animate\b|<animateTransform\b|<animateMotion\b|<set\b|@keyframes\b|animation\s*[:=]/i.test(svgText)) {
+    return svgText;
+  }
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  if (!doc || !doc.documentElement || doc.querySelector('parsererror') || doc.documentElement.localName !== 'svg') return svgText;
+  const payloads = options.payloads || null;
+  const fillPayloads = s => payloads
+    ? s.replace(/@@IMG_(\d+)@@/g, (m, idx) => payloads[Number(idx)] ?? m)
+    : s;
+
+  const records = [];
+  let pathOrdinal = 0;
+  const walk = node => {
+    if (!node || node.nodeType !== 1) return;
+    if (node.localName === 'path') {
+      const ordinal = pathOrdinal++;
+      const d = node.getAttribute('d');
+      const subpaths = d ? parsePathSubpaths(d) : null;
+      if (subpaths && subpaths.length) {
+        for (const sp of subpaths) sp.anchorActive = new Array(sp.segments.length + 1).fill(true);
+        records.push({
+          el: node, d, subpaths, ordinal,
+          active: subpaths.map(() => true),
+          anchors: subpaths.reduce((sum, sp) => sum + sp.anchors, 0),
+          bytes: d.length,
+          touched: false,
+          anchorCandidates: null,
+        });
+      }
+    }
+    for (const child of node.children || []) walk(child);
+  };
+  walk(doc.documentElement);
+  if (!records.length) return svgText;
+  // Largest path data first so a limited render budget targets the biggest wins.
+  records.sort((a, b) => b.bytes - a.bytes);
+
+  const { w, h } = getVectorRenderSize(doc.documentElement, options.maxDimension || 1024);
+  const serializer = new XMLSerializer();
+  const renderCurrent = async () => renderSvgTransparent(fillPayloads(serializer.serializeToString(doc)), w, h);
+
+  let refPixels;
+  try { refPixels = await renderCurrent(); }
+  catch { return svgText; }
+
+  const stats = { culledPaths: 0, culledSubpaths: 0, culledAnchors: 0, anchorsTrimmed: 0, tests: 0 };
+  let anchorLocator = null;
+  const maxTests = options.maxTests ?? 180;
+  const maxTimeMs = options.maxTimeMs ?? 6000;
+  const startTime = performance.now();
+  let stopped = false, budgetExhausted = false;
+
+  const shouldStop = () => {
+    if (stopped) return true;
+    if (options.isCancelled && options.isCancelled()) { stopped = true; return true; }
+    if (stats.tests >= maxTests || performance.now() - startTime > maxTimeMs) {
+      stopped = true;
+      budgetExhausted = true;
+      return true;
+    }
+    return false;
+  };
+
+  const syncPathD = rec => {
+    let anySub = false, allSub = true;
+    for (const on of rec.active) {
+      if (on) anySub = true;
+      else allSub = false;
+    }
+    if (!anySub) { rec.el.removeAttribute('d'); return; }
+    let allAnchors = allSub;
+    if (allAnchors) {
+      for (const sp of rec.subpaths) {
+        if (sp.anchorActive && !sp.anchorActive.every(Boolean)) { allAnchors = false; break; }
+      }
+    }
+    if (allAnchors) { rec.el.setAttribute('d', rec.d); return; }
+    let out = '';
+    for (let i = 0; i < rec.subpaths.length; i++) {
+      if (!rec.active[i]) continue;
+      const sp = rec.subpaths[i];
+      if (!sp.anchorActive || sp.anchorActive.every(Boolean) || sp.complex) {
+        out += rawSubpathPart(rec.d, rec.subpaths, rec.active, i);
+      } else {
+        out += serializeSubpathAnchors(sp, sp.anchorActive);
+      }
+    }
+    if (!out) rec.el.removeAttribute('d');
+    else rec.el.setAttribute('d', out);
+  };
+
+  // Returns true if the subset was removed, false if keeping it is necessary,
+  // or null if the budget/cancellation stopped the scan.
+  const tryRemoveSubset = async (rec, indices) => {
+    if (shouldStop()) return null;
+    const beforeD = rec.el.getAttribute('d');
+    for (const i of indices) rec.active[i] = false;
+    syncPathD(rec);
+    stats.tests++;
+    let identical = false;
+    try {
+      const pixels = await renderCurrent();
+      identical = imageDataPixelsEqual(refPixels, pixels);
+    } catch { /* treat render failures as a visible change */ }
+    if (identical) {
+      stats.culledSubpaths += indices.length;
+      stats.culledAnchors += indices.reduce((sum, i) => sum + rec.subpaths[i].anchors, 0);
+      if (!rec.touched) { rec.touched = true; stats.culledPaths++; }
+      return true;
+    }
+    for (const i of indices) rec.active[i] = true;
+    if (beforeD === null) rec.el.removeAttribute('d');
+    else rec.el.setAttribute('d', beforeD);
+    return false;
+  };
+
+  const cullSubset = async (rec, indices) => {
+    if (!indices.length || stopped) return;
+    const res = await tryRemoveSubset(rec, indices);
+    if (res !== false || indices.length === 1) return;
+    const mid = indices.length >> 1;
+    await cullSubset(rec, indices.slice(0, mid));
+    if (!stopped) await cullSubset(rec, indices.slice(mid));
+  };
+
+  const tryRemoveAnchorSubset = async (rec, sp, indices) => {
+    if (shouldStop()) return null;
+    const beforeD = rec.el.getAttribute('d');
+    for (const idx of indices) sp.anchorActive[idx] = false;
+    syncPathD(rec);
+    stats.tests++;
+    let identical = false;
+    try {
+      const pixels = await renderCurrent();
+      identical = imageDataPixelsEqualForAnchors(refPixels, pixels, rec.visibilityMask);
+    } catch { /* treat render failures as a visible change */ }
+    if (identical) {
+      stats.anchorsTrimmed += indices.length;
+      stats.culledAnchors += indices.length;
+      if (!rec.touched) { rec.touched = true; stats.culledPaths++; }
+      return true;
+    }
+    for (const idx of indices) sp.anchorActive[idx] = true;
+    if (beforeD === null) rec.el.removeAttribute('d');
+    else rec.el.setAttribute('d', beforeD);
+    return false;
+  };
+
+  const cullAnchorSubset = async (rec, sp, indices) => {
+    if (!indices.length || stopped) return;
+    const res = await tryRemoveAnchorSubset(rec, sp, indices);
+    if (res !== false || indices.length === 1) return;
+    const mid = indices.length >> 1;
+    await cullAnchorSubset(rec, sp, indices.slice(0, mid));
+    if (!stopped) await cullAnchorSubset(rec, sp, indices.slice(mid));
+  };
+
+  const collectAnchorCandidates = (rec, mask) => {
+    if (!mask || !anchorLocator) return null;
+    const bySub = [];
+    for (let si = 0; si < rec.subpaths.length; si++) {
+      const sp = rec.subpaths[si];
+      const list = [];
+      bySub[si] = list;
+      if (sp.complex) continue;
+      const lastIdx = sp.segments.length;
+      const firstIdx = sp.closed ? 1 : 0; // closed subpaths keep their start anchor
+      for (let idx = firstIdx; idx <= lastIdx; idx++) {
+        const pt = anchorPoint(sp, idx);
+        if (!pt) continue;
+        const pix = anchorLocator.locate(rec.ordinal, pt.x, pt.y);
+        if (!pix) continue;
+        const ix = Math.round(pix.x), iy = Math.round(pix.y);
+        let hidden = true;
+        // Require a small neighborhood around the anchor to be hidden too, so a
+        // rounding/antialias boundary pixel on a visible path isn't misclassified.
+        for (let dy = -2; dy <= 2 && hidden; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const x = ix + dx, y = iy + dy;
+            if (x >= 0 && x < w && y >= 0 && y < h && maskBit(mask, y * w + x)) {
+              hidden = false;
+              break;
+            }
+          }
+        }
+        if (hidden) list.push(idx);
+      }
+    }
+    return bySub;
+  };
+
+  try {
+    try { anchorLocator = createPathAnchorLocator(doc, w, h); } catch {}
+
+    // Pass 1: fully hidden paths cost one render each and are checked first so
+    // a large visible path can't exhaust the budget before hidden ones are found.
+    // For visible paths the same render gives a contribution mask used to locate
+    // anchors sitting in hidden/occluded regions for the individual-anchor pass.
+    const partial = [];
+    for (const rec of records) {
+      if (shouldStop()) break;
+      const all = rec.subpaths.map((_, i) => i);
+      const beforeD = rec.el.getAttribute('d');
+      for (const i of all) rec.active[i] = false;
+      syncPathD(rec);
+      stats.tests++;
+      let pixels = null, identical = false;
+      try {
+        pixels = await renderCurrent();
+        identical = imageDataPixelsEqual(refPixels, pixels);
+      } catch { /* treat render failures as a visible change */ }
+      if (identical) {
+        stats.culledSubpaths += all.length;
+        stats.culledAnchors += all.reduce((sum, i) => sum + rec.subpaths[i].anchors, 0);
+        if (!rec.touched) { rec.touched = true; stats.culledPaths++; }
+        continue;
+      }
+      for (const i of all) rec.active[i] = true;
+      if (beforeD === null) rec.el.removeAttribute('d');
+      else rec.el.setAttribute('d', beforeD);
+      partial.push(rec);
+      if (pixels && anchorLocator) {
+        const mask = buildPathVisibilityMask(refPixels, pixels);
+        if (mask) {
+          rec.visibilityMask = mask.strong;
+          rec.anchorCandidates = collectAnchorCandidates(rec, mask.visible);
+        }
+      }
+    }
+
+    // Pass 2: for visible paths, find hidden subpaths with batched bisection.
+    for (const rec of partial) {
+      if (stopped) break;
+      const active = [];
+      for (let i = 0; i < rec.subpaths.length; i++) if (rec.active[i]) active.push(i);
+      if (active.length <= 1) continue;
+      const mid = active.length >> 1;
+      await cullSubset(rec, active.slice(0, mid));
+      if (!stopped) await cullSubset(rec, active.slice(mid));
+    }
+
+    // Pass 3: cull individual anchors inside still-visible subpaths. Candidates
+    // were prefiltered to anchors that lie in pixels this path does not visibly
+    // contribute to (typically under a later opaque element), then verified with
+    // the same render-diff oracle.
+    for (const rec of partial) {
+      if (stopped) break;
+      if (!rec.anchorCandidates) continue;
+      for (let si = 0; si < rec.subpaths.length && !stopped; si++) {
+        if (!rec.active[si]) continue;
+        const sp = rec.subpaths[si];
+        if (sp.complex) continue;
+        const cand = rec.anchorCandidates[si];
+        if (!cand || !cand.length) continue;
+        const indices = cand.filter(idx => sp.anchorActive[idx]);
+        if (!indices.length) continue;
+        await cullAnchorSubset(rec, sp, indices);
+      }
+    }
+  } finally {
+    if (anchorLocator) anchorLocator.cleanup();
+  }
+
+  if (budgetExhausted && log) {
+    log(`Vector anchor culling stopped at render budget (${stats.tests} tests)`);
+  }
+  if (!stats.culledAnchors) return svgText;
+
+  let out;
+  try { out = serializer.serializeToString(doc); }
+  catch { return svgText; }
+  const beforeBytes = new TextEncoder().encode(svgText).length;
+  const afterBytes = new TextEncoder().encode(out).length;
+  if (log) {
+    const saved = Math.max(0, beforeBytes - afterBytes);
+    log(`Culled ${stats.culledAnchors.toLocaleString()} hidden path anchor(s) (${stats.culledSubpaths.toLocaleString()} whole subpath(s), ${stats.anchorsTrimmed.toLocaleString()} individual anchor(s)) from ${stats.culledPaths.toLocaleString()} path(s) · ${saved.toLocaleString()} B saved (${stats.tests} render test${stats.tests === 1 ? '' : 's'})`);
+  }
+  return out;
+}
+
 // Tab 1: Optimizer
 const IS_MOBILE = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
 if (IS_MOBILE) {
@@ -811,13 +1528,23 @@ runBtn.onclick = async () => {
     const useAvif = document.getElementById('optAvif').checked;
     const useJpeg = document.getElementById('optJpeg').checked;
     const usePng = document.getElementById('optPng').checked;
+    const usePngSvg = document.getElementById('optPngSvg').checked;
     const useBake = document.getElementById('optBake').checked;
     const useSvgo = document.getElementById('optSvgo').checked;
+    const useCull = document.getElementById('optCull').checked;
 
     const ext = (selectedFile.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
     const isRaster = RASTER_EXTS.has(ext);
-    let template = '', refSvg = '';
+    let template = '', refSvg = '', vectorCulled = false;
+    const anchorPayloads = [];
     const imgs = [];
+    const cullOpts = payloads => ({
+      payloads,
+      maxDimension: IS_MOBILE ? 640 : 1024,
+      maxTests: IS_MOBILE ? 60 : 180,
+      maxTimeMs: IS_MOBILE ? 2500 : 6000,
+      isCancelled: () => cancelled,
+    });
 
     if (isRaster) {
       const buf = new Uint8Array(await selectedFile.arrayBuffer());
@@ -838,7 +1565,12 @@ runBtn.onclick = async () => {
         if (origBlobUrl) URL.revokeObjectURL(origBlobUrl);
         origBlobUrl = URL.createObjectURL(new Blob([refSvg], { type: 'image/svg+xml' }));
 
-        const base = useBake ? bakeSvgTransforms(svgText, 0, logLine) : svgText;
+        let base = useBake ? bakeSvgTransforms(svgText, 0, logLine) : svgText;
+        if (useCull) {
+          document.getElementById('statusText').textContent = 'Culling hidden vector anchors...';
+          base = await cullHiddenVectorDetails(base, logLine, cullOpts());
+          vectorCulled = true;
+        }
         const enc = new TextEncoder();
         const vecCands = [];
 
@@ -904,6 +1636,7 @@ runBtn.onclick = async () => {
         }
       } else {
         let idx = 0;
+        for (let i = 0; i < matches.length; i++) anchorPayloads[i] = matches[i][0];
         template = svgText.replace(DATA_URI_RE, () => `@@IMG_${idx++}@@`);
         template = template.replace(/<image\b[^>]*>/g, tag => {
           if (tag.includes('preserveAspectRatio')) return tag;
@@ -932,6 +1665,10 @@ runBtn.onclick = async () => {
       }
     }
 
+    if (useCull && !isRaster && !vectorCulled) {
+      document.getElementById('statusText').textContent = 'Culling hidden vector anchors...';
+      template = await cullHiddenVectorDetails(template, logLine, cullOpts(anchorPayloads));
+    }
     logLine(`Images: ` + imgs.map(x => `#${x.idx+1} ${x.imgData.width}x${x.imgData.height} (${x.kind})`).join(', '));
     if (useBake && !isRaster) template = bakeSvgTransforms(template, imgs.length, logLine);
     if (useSvgo && !isRaster) template = await minifySvgBrowser(template, targetBytes, logLine);
@@ -999,17 +1736,40 @@ runBtn.onclick = async () => {
       if (anyAlpha) for (const s of [0.85, 0.7, 0.55, 0.4, 0.3]) tasks.push({ label: 'WebP (lossy alpha)', mode: 'webp', scale: s, extra: { aq: 70 } });
     }
     if (useAvif) for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.35]) tasks.push({ label: 'AVIF', mode: 'avif', scale: s, extra: {} });
-    if (useJpeg && !anyAlpha) for (const s of [1.0, 0.85, 0.7, 0.55, 0.4]) tasks.push({ label: 'JPEG', mode: 'jpeg', scale: s, extra: {} });
-    if (usePng && allMono) {
-      for (const s of [0.9, 0.85, 0.8, 0.7]) tasks.push({ label: 'PNG 1-bit alpha', mode: 'mono_png', scale: s, extra: { levels: 2 } });
-      for (const s of [0.7, 0.6, 0.5]) tasks.push({ label: 'PNG 3-level alpha', mode: 'mono_png', scale: s, extra: { levels: 3 } });
+    if (useJpeg && !anyAlpha) {
+      for (const s of pngScales([1.0, 0.85, 0.7, 0.55, 0.4], false)) {
+        tasks.push({ label: 'JPEG', mode: 'jpeg', scale: s, extra: {} });
+      }
     }
-    if (usePng && allMono && matteTemplate) {
-      for (const s of [0.9, 0.8, 0.7, 0.6, 0.5, 0.4]) tasks.push({ label: 'PNG ink mask', mode: 'mono_mask_png', scale: s, extra: {} });
-    }
-    if (usePng) {
-      for (const s of [1.0, 0.85, 0.75, 0.6, 0.5, 0.4, 0.3, 0.25]) tasks.push({ label: 'PNG', mode: 'png', scale: s, extra: {} });
-    }
+    // Unwrapped PNG output must fit within one of the NationStates PNG flag boxes.
+    const NS_PNG_BOXES = [[428, 284], [535, 355], [321, 568]];
+    const fitsNsPngDims = (w, h) => NS_PNG_BOXES.some(([bw, bh]) => w <= bw && h <= bh);
+    const pngScaleAllowed = s => !isRaster || detailImgs.every(x =>
+      fitsNsPngDims(Math.max(1, Math.round(x.imgData.width * s)), Math.max(1, Math.round(x.imgData.height * s))));
+    const pngScales = (base, wrap) => {
+      if (!isRaster || wrap) return base;
+      const fit = [];
+      for (const [bw, bh] of NS_PNG_BOXES) {
+        for (const x of detailImgs) {
+          const s = Math.min(bw / x.imgData.width, bh / x.imgData.height);
+          if (s > 0 && s < 1) fit.push(s * (1 - 1e-9));
+        }
+      }
+      return [...new Set([...base, ...fit])].filter(pngScaleAllowed).sort((a, b) => b - a);
+    };
+    const addPngTasks = (wrap) => {
+      const label = 'PNG';
+      if (allMono) {
+        for (const s of pngScales([0.9, 0.85, 0.8, 0.7], wrap)) tasks.push({ label: `${label} 1-bit alpha`, mode: 'mono_png', scale: s, extra: { levels: 2, wrap } });
+        for (const s of pngScales([0.7, 0.6, 0.5], wrap)) tasks.push({ label: `${label} 3-level alpha`, mode: 'mono_png', scale: s, extra: { levels: 3, wrap } });
+      }
+      if (allMono && matteTemplate) {
+        for (const s of pngScales([0.9, 0.8, 0.7, 0.6, 0.5, 0.4], wrap)) tasks.push({ label: `${label} ink mask`, mode: 'mono_mask_png', scale: s, extra: { wrap } });
+      }
+      for (const s of pngScales([1.0, 0.85, 0.75, 0.6, 0.5, 0.4, 0.3, 0.25], wrap)) tasks.push({ label, mode: 'png', scale: s, extra: { wrap } });
+    };
+    if (usePng) addPngTasks(false);
+    if (usePngSvg) addPngTasks(true);
 
     const isMobile = IS_MOBILE;
     const maxWorkers = isMobile ? 2 : 8;
@@ -1109,7 +1869,7 @@ runBtn.onclick = async () => {
             finishOne(w);
           }
         };
-        w.postMessage({ type: 'init', template, matteTemplate, targetBytes, fixedPayloads, isMobile });
+        w.postMessage({ type: 'init', template, matteTemplate, targetBytes, fixedPayloads, isMobile, isRaster });
       }
     });
 
@@ -1255,7 +2015,9 @@ window.previewCand = cid => {
   document.getElementById('compareBox').style.display = 'grid';
   document.getElementById('candTitle').textContent = `${c.label} @ ${Math.round(c.scale*100)}% (${(c.bytes/1000).toFixed(1)} KB)`;
   document.getElementById('imgOrig').src = origBlobUrl;
-  document.getElementById('imgCand').src = URL.createObjectURL(new Blob([c.svg], { type: 'image/svg+xml' }));
+  document.getElementById('imgCand').src = c.outBytes
+    ? URL.createObjectURL(new Blob([c.outBytes], { type: c.outFmt === 'jpeg' ? 'image/jpeg' : 'image/png' }))
+    : URL.createObjectURL(new Blob([c.svg], { type: 'image/svg+xml' }));
 };
 
 window.downloadCand = cid => {
@@ -1263,8 +2025,14 @@ window.downloadCand = cid => {
   if (!c) return;
   const stem = selectedFile.name.replace(/\.[^.]+$/, '');
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([c.svg], { type: 'image/svg+xml' }));
-  a.download = `${stem}-opt.svg`;
+  if (c.outBytes) {
+    const jpeg = c.outFmt === 'jpeg';
+    a.href = URL.createObjectURL(new Blob([c.outBytes], { type: jpeg ? 'image/jpeg' : 'image/png' }));
+    a.download = `${stem}-opt${jpeg ? '.jpg' : '.png'}`;
+  } else {
+    a.href = URL.createObjectURL(new Blob([c.svg], { type: 'image/svg+xml' }));
+    a.download = `${stem}-opt.svg`;
+  }
   a.click();
 };
 

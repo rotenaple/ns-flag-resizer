@@ -104,6 +104,21 @@ function alphaToMaskImageData(imgData) {
   return out;
 }
 
+// Direct-color version of the ink mask for standalone PNG output (raster inputs).
+function colorizeMonoMask(imgData, rgb) {
+  const [r, g, b] = rgb || [0, 0, 0];
+  const out = new ImageData(new Uint8ClampedArray(imgData.data.length), imgData.width, imgData.height);
+  const src = imgData.data;
+  const dst = out.data;
+  for (let i = 0; i < src.length; i += 4) {
+    dst[i] = r;
+    dst[i + 1] = g;
+    dst[i + 2] = b;
+    dst[i + 3] = src[i + 3];
+  }
+  return out;
+}
+
 async function encodeCanvasBlob(imgData, mime, quality) {
   const c = new OffscreenCanvas(imgData.width, imgData.height);
   c.getContext('2d').putImageData(imgData, 0, 0);
@@ -167,6 +182,14 @@ function assemble(payloads, template = STATE.template) {
   return s;
 }
 
+// For raster sources, PNG-mode results are delivered as standalone PNG files.
+function rasterOutputOf(payloads, fmt = 'png', forceSvg = false) {
+  if (!STATE.isRaster || forceSvg) return null;
+  const vals = Object.values(payloads);
+  if (vals.length !== 1 || vals[0].fmt !== fmt) return null;
+  return vals[0].bytes;
+}
+
 self.onmessage = async (e) => {
   const msg = e.data;
   if (msg.type === 'init') {
@@ -176,6 +199,7 @@ self.onmessage = async (e) => {
       targetBytes: msg.targetBytes,
       fixedPayloads: msg.fixedPayloads,
       isMobile: !!msg.isMobile,
+      isRaster: !!msg.isRaster,
     };
     self.postMessage({ type: 'ready' });
     return;
@@ -205,13 +229,15 @@ self.onmessage = async (e) => {
         }
         if (ok) {
           const svg = assemble(pl);
-          const len = encoder.encode(svg).length;
+          const outBytes = mode === 'mono_png' ? rasterOutputOf(pl, 'png', extra.wrap) : null;
+          const len = outBytes ? outBytes.length : encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
-            kept.push({ params: `lossless N=${extra.levels}`, bytes: len, svg });
+            kept.push({ params: `lossless N=${extra.levels}`, bytes: len, svg, outBytes });
           }
         }
       } else if (mode === 'mono_mask_webp' || mode === 'mono_mask_png') {
         const usePngPalette = mode === 'mono_mask_png';
+        const rasterPng = usePngPalette && STATE.isRaster && imgs.length === 1 && !extra.wrap;
         let lo = usePngPalette ? 0 : 1;
         let hi = usePngPalette ? PNG_PALETTE_STEPS.length - 1 : 98;
         const fitPoints = [];
@@ -221,7 +247,9 @@ self.onmessage = async (e) => {
           const pl = { ...STATE.fixedPayloads };
           let ok = true;
           for (const d of imgs) {
-            const mask = alphaToMaskImageData(resized[d.idx]);
+            const mask = rasterPng
+              ? colorizeMonoMask(resized[d.idx], d.monoRgb)
+              : alphaToMaskImageData(resized[d.idx]);
             const bytes = usePngPalette
               ? await encodePng(mask, cnum)
               : await encodeWebp(mask, q, 100, false);
@@ -230,10 +258,11 @@ self.onmessage = async (e) => {
           }
           if (!ok) break;
           const svg = assemble(pl, STATE.matteTemplate);
-          const len = encoder.encode(svg).length;
+          const outBytes = rasterPng ? rasterOutputOf(pl, 'png') : null;
+          const len = outBytes ? outBytes.length : encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
             const params = usePngPalette ? `${cnum} alpha shades` : `q=${q}`;
-            fitPoints.push({ bytes: len, params, svg });
+            fitPoints.push({ bytes: len, params, svg, outBytes });
             lo = mid + 1;
           } else {
             hi = mid - 1;
@@ -248,6 +277,7 @@ self.onmessage = async (e) => {
           }
         }
       } else if (mode === 'png') {
+        const rasterPng = STATE.isRaster && imgs.length === 1 && !extra.wrap;
         let losslessBytes = Infinity;
         {
           const pl = { ...STATE.fixedPayloads };
@@ -259,10 +289,11 @@ self.onmessage = async (e) => {
           }
           if (ok) {
             const svg = assemble(pl);
-            const len = encoder.encode(svg).length;
+            const outBytes = rasterPng ? rasterOutputOf(pl, 'png') : null;
+            const len = outBytes ? outBytes.length : encoder.encode(svg).length;
             if (len <= STATE.targetBytes) {
               losslessBytes = len;
-              kept.push({ bytes: len, params: 'lossless', svg });
+              kept.push({ bytes: len, params: 'lossless', svg, outBytes });
             }
           }
         }
@@ -282,9 +313,10 @@ self.onmessage = async (e) => {
             }
             if (!ok) break;
             const svg = assemble(pl);
-            const len = encoder.encode(svg).length;
+            const outBytes = rasterPng ? rasterOutputOf(pl, 'png') : null;
+            const len = outBytes ? outBytes.length : encoder.encode(svg).length;
             if (len <= STATE.targetBytes) {
-              fitPoints.push({ bytes: len, params: `${cnum} colors`, svg });
+              fitPoints.push({ bytes: len, params: `${cnum} colors`, svg, outBytes });
               lo = mid + 1;
             } else {
               hi = mid - 1;
@@ -322,10 +354,11 @@ self.onmessage = async (e) => {
           }
           if (!ok) break;
           const svg = assemble(pl);
-          const len = encoder.encode(svg).length;
+          const outBytes = mode === 'jpeg' ? rasterOutputOf(pl, 'jpeg', extra.wrap) : null;
+          const len = outBytes ? outBytes.length : encoder.encode(svg).length;
           if (len <= STATE.targetBytes) {
             const desc = `q=${q}` + (mode === 'webp' && (extra.aq ?? 100) < 100 ? ` aq=${extra.aq}` : '');
-            fitPoints.push({ q, bytes: len, params: desc, svg });
+            fitPoints.push({ q, bytes: len, params: desc, svg, outBytes });
             lo = q + 1;
           } else {
             hi = q - 1;
@@ -342,13 +375,17 @@ self.onmessage = async (e) => {
       }
 
       const dims = imgs.map((d) => `${d.width}x${d.height}`).join(', ');
+      const outFmt = mode === 'jpeg' ? 'jpeg' : 'png';
 
       self.postMessage({
         type: 'result',
         taskId,
         label,
         scale,
-        candidates: kept.map((p) => ({ label, scale, dims, params: p.params, bytes: p.bytes, svg: p.svg })),
+        candidates: kept.map((p) => ({
+          label, scale, dims, params: p.params, bytes: p.bytes, svg: p.svg,
+          ...(p.outBytes ? { outBytes: p.outBytes, outFmt } : {}),
+        })),
       });
     } catch (err) {
       self.postMessage({ type: 'result', taskId, label, scale, candidates: [], error: String(err) });
