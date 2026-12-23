@@ -38,6 +38,10 @@
   }
   .drop.drag { border-color: #222; background: #f0f0f0; }
   .hint { color: #555; font-size: .88rem; }
+  details.compat { margin-top: .35rem; }
+  details.compat > summary { cursor: pointer; width: fit-content; user-select: none; }
+  details.compat > summary:hover { color: #222; }
+  details.compat .compat-notes { margin: .35rem 0 0; }
   label[title]::after {
     content: "?";
     display: inline-flex;
@@ -138,6 +142,14 @@
         <button id="runBtn" disabled>Optimize</button>
         <button id="cancelBtn" style="display:none">Cancel</button>
       </div>
+      <details class="compat">
+        <summary class="hint">Format compatibility &amp; browser support</summary>
+        <p class="hint compat-notes">
+          <span id="codecBrowserSupport" aria-live="polite">Checking which formats this browser can display...</span><br>
+          <b>Compatibility:</b>
+          <b>WebP</b> works on almost every device (broadly supported since 2020), and <b>AVIF</b> works in most modern browsers (since 2023). The main exceptions are older devices: in Safari, iPhones and iPads on iOS/iPadOS 15 or older (such as the iPhone 7 and iPad Air 2) can't display AVIF, and Macs on macOS 10.15 Catalina or older can't display WebP or AVIF. Very old Android 4.4 devices may not display AVIF either, and built-in browsers (in apps, smart TVs, and consoles) can be inconsistent depending on the implementation.
+        </p>
+      </details>
       <p class="hint" style="margin-bottom:0">
         <b>SSIM</b> (0–1, higher is closer): color-aware structural similarity to the original (0.98+ virtually identical, 0.90–0.95 very close; penalizes color shifts and worst 5% of blocks).
         <b>PSNR</b> (dB, higher is lower pixel error): 30+ dB is good, 40+ dB near-lossless.
@@ -754,7 +766,7 @@ async function minifySvgBrowser(template, targetBytes, log) {
         plugins: [{ name: 'preset-default', params: { overrides: { cleanupIds: false } } }],
       });
       if (res && res.data && res.data.includes('@@IMG_0@@')) {
-        template = res.data;
+        template = ensureSvgDimensions(res.data);
         const len = enc.encode(template.replace(/@@IMG_\d+@@/g, '')).length;
         log(`SVGO (precision ${prec}): markup ${len.toLocaleString()} B`);
         if (len <= targetBytes * 0.55) break;
@@ -1508,6 +1520,43 @@ function logLine(msg) {
   el.scrollTop = el.scrollHeight;
 }
 
+// Feature-detect the formats this browser can actually display, instead of
+// guessing from the user agent or OS version.
+const CODEC_PROBES = {
+  // 160x120 lossless WebP (80 B)
+  webp: 'data:image/webp;base64,UklGRkgAAABXRUJQVlA4TDsAAAAvn8AdAB8gJCDuWCzZaYuQgJDN8n+CMUICwhLZYnvnP7iKUwxk0jYzOZMzubcKSkT/JyDoUG9ytKg3AQA=',
+  // 160x120 lossy AVIF from @jsquash/avif (379 B)
+  avif: 'data:image/avif;base64,AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADybWV0YQAAAAAAAAAoaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAGxpYmF2aWYAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAABGgAAAGEAAAAoaWluZgAAAAAAAQAAABppbmZlAgAAAAABAABhdjAxQ29sb3IAAAAAamlwcnAAAABLaXBjbwAAABRpc3BlAAAAAAAAAKAAAAB4AAAAEHBpeGkAAAAAAwgICAAAAAxhdjFDgQAMAAAAABNjb2xybmNseAACAAIABoAAAAAXaXBtYQAAAAAAAAABAAEEAQKDBAAAAGltZGF0EgAKCRgdp/u0QICBoTJSRGQAAASAAQC0Xxc8CxIxvA4yaxPzcKHu7fMqAUeeL+FAZHsbpP3FhnbnH5xsMNW7h5uEnuDzZhNETwNo9QRUnv7ius8tGBlGJ0NtHYFVEvwrgA==',
+};
+function canDecodeImageUrl(src, timeoutMs = 3000) {
+  return new Promise(resolve => {
+    const img = new Image();
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    img.onload = () => finish(img.naturalWidth > 0 || img.width > 0);
+    img.onerror = () => finish(false);
+    img.src = src;
+  });
+}
+(async () => {
+  const el = document.getElementById('codecBrowserSupport');
+  if (!el) return;
+  const [webp, avif] = await Promise.all([
+    canDecodeImageUrl(CODEC_PROBES.webp),
+    canDecodeImageUrl(CODEC_PROBES.avif),
+  ]);
+  if (webp && avif) el.textContent = 'This browser can display both WebP and AVIF.';
+  else if (webp) el.textContent = 'This browser can display WebP, but not AVIF. For viewing here, choose WebP or PNG/JPEG.';
+  else if (avif) el.textContent = 'This browser can display AVIF, but not WebP. For viewing here, choose AVIF or PNG/JPEG.';
+  else el.textContent = 'This browser can display neither WebP nor AVIF. For viewing here, choose PNG/JPEG.';
+})();
+
 runBtn.onclick = async () => {
   if (!selectedFile) return;
   runBtn.disabled = true;
@@ -1551,7 +1600,7 @@ runBtn.onclick = async () => {
       if (isAnimatedGif(buf)) throw new Error('Animated GIFs are not supported. Please provide a static image.');
       const imgData = await decodeBytesToImageData(buf, selectedFile.type || 'image/png');
       const info = classifyImageData(imgData);
-      template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${imgData.width} ${imgData.height}"><image width="${imgData.width}" height="${imgData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
+      template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${imgData.width}" height="${imgData.height}" viewBox="0 0 ${imgData.width} ${imgData.height}"><image width="${imgData.width}" height="${imgData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
       refSvg = template.replace('@@IMG_0@@', `data:${selectedFile.type || 'image/png'};base64,${bytesToBase64(buf)}`);
       imgs.push({ idx: 0, imgData, origBytes: buf.length, ...info });
     } else {
@@ -1565,7 +1614,7 @@ runBtn.onclick = async () => {
         if (origBlobUrl) URL.revokeObjectURL(origBlobUrl);
         origBlobUrl = URL.createObjectURL(new Blob([refSvg], { type: 'image/svg+xml' }));
 
-        let base = useBake ? bakeSvgTransforms(svgText, 0, logLine) : svgText;
+        let base = ensureSvgDimensions(useBake ? bakeSvgTransforms(svgText, 0, logLine) : svgText);
         if (useCull) {
           document.getElementById('statusText').textContent = 'Culling hidden vector anchors...';
           base = await cullHiddenVectorDetails(base, logLine, cullOpts());
@@ -1591,13 +1640,14 @@ runBtn.onclick = async () => {
               plugins: [{ name: 'preset-default', params: { overrides: { cleanupIds: false } } }],
             });
             if (res && res.data) {
-              const len = enc.encode(res.data).length;
-              if (p >= 1 && len < smallestVecLen) { smallestVecSvg = res.data; smallestVecLen = len; }
+              const candidateSvg = ensureSvgDimensions(res.data);
+              const len = enc.encode(candidateSvg).length;
+              if (p >= 1 && len < smallestVecLen) { smallestVecSvg = candidateSvg; smallestVecLen = len; }
               if (len <= targetBytes) {
-                const cData = await renderSvgToImageData(res.data, 600);
+                const cData = await renderSvgToImageData(candidateSvg, 600);
                 const met = calcMetrics(cData, refData);
                 const cid = 'v' + Math.random().toString(36).slice(2, 8);
-                const rec = { id: cid, label: 'Vector (SVGO)', scale: 1, dims: 'vector', params: `precision=${p}`, bytes: len, svg: res.data, ssim: met.ssim, psnr: met.psnr };
+                const rec = { id: cid, label: 'Vector (SVGO)', scale: 1, dims: 'vector', params: `precision=${p}`, bytes: len, svg: candidateSvg, ssim: met.ssim, psnr: met.psnr };
                 vecCands.push(rec);
                 candStore[cid] = rec;
                 logLine(`Vector SVGO p=${p} -> ${len.toLocaleString()} B | SSIM ${met.ssim.toFixed(4)} | PSNR ${met.psnr.toFixed(2)} dB`);
@@ -1629,7 +1679,7 @@ runBtn.onclick = async () => {
         } else {
           logLine('Could not isolate heavy elements; rasterizing full SVG to fit...');
           const hiData = await renderSvgToImageData(refSvg, 1200);
-          template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
+          template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${hiData.width}" height="${hiData.height}" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
           imgs.push({ idx: 0, imgData: hiData, origBytes: enc.encode(svgText).length, ...classifyImageData(hiData) });
           warnEl.innerHTML = `<b>Warning:</b> Pure vector output exceeded the target size and could not be split selectively, so the SVG was rasterized to fit. If this is not desired, simplify your design in a vector editor.`;
           warnEl.style.display = 'block';
@@ -1672,6 +1722,7 @@ runBtn.onclick = async () => {
     logLine(`Images: ` + imgs.map(x => `#${x.idx+1} ${x.imgData.width}x${x.imgData.height} (${x.kind})`).join(', '));
     if (useBake && !isRaster) template = bakeSvgTransforms(template, imgs.length, logLine);
     if (useSvgo && !isRaster) template = await minifySvgBrowser(template, targetBytes, logLine);
+    template = ensureSvgDimensions(template);
 
     let markupBytes = new TextEncoder().encode(template.replace(/@@IMG_\d+@@/g, '')).length;
     if (markupBytes >= targetBytes * 0.85) {
@@ -1687,7 +1738,7 @@ runBtn.onclick = async () => {
       } else {
         logLine('Could not isolate heavy vector elements; rasterizing full SVG to fit...');
         const hiData = await renderSvgToImageData(refSvg, 1200);
-        template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
+        template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${hiData.width}" height="${hiData.height}" viewBox="0 0 ${hiData.width} ${hiData.height}"><image width="${hiData.width}" height="${hiData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
         imgs.length = 0;
         imgs.push({ idx: 0, imgData: hiData, origBytes: new TextEncoder().encode(refSvg).length, ...classifyImageData(hiData) });
         markupBytes = new TextEncoder().encode(template.replace(/@@IMG_\d+@@/g, '')).length;
@@ -2078,6 +2129,34 @@ function normalizeSvgSize(svgText, w, h) {
   return svgText.replace(/<svg\b([^>]*)>/, (_, attrs) => {
     const clean = attrs.replace(/\s+(?:width|height)="[^"]*"/g, '');
     return `<svg${clean} width="${w}" height="${h}">`;
+  });
+}
+
+// Ensure an outer <svg> has a numeric intrinsic size derived from its viewBox.
+// Without width/height, some browsers report naturalWidth 0 or paint a cropped
+// image when an SVG is loaded into an <img> and drawn to a canvas.
+function ensureSvgDimensions(svgText) {
+  if (typeof svgText !== 'string') return svgText;
+  return svgText.replace(/<svg\b([^>]*)>/, (tag, attrs) => {
+    const vbMatch = attrs.match(/\bviewBox\s*=\s*["']([^"']+)["']/i);
+    if (!vbMatch) return tag;
+    const vb = vbMatch[1].trim().split(/[\s,]+/).map(Number);
+    if (vb.length !== 4 || !(vb[2] > 0) || !(vb[3] > 0)) return tag;
+    const attrVal = name => {
+      const m = attrs.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']*)["']`, 'i'));
+      return m ? m[1].trim() : null;
+    };
+    const numeric = v => v !== null && /^(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/i.test(v) && parseFloat(v) > 0;
+    const wAttr = attrVal('width'), hAttr = attrVal('height');
+    if (numeric(wAttr) && numeric(hAttr)) return tag;
+    let w = numeric(wAttr) ? parseFloat(wAttr) : null;
+    let h = numeric(hAttr) ? parseFloat(hAttr) : null;
+    if (w === null && h === null) { w = vb[2]; h = vb[3]; }
+    else if (w === null) w = h * vb[2] / vb[3];
+    else h = w * vb[3] / vb[2];
+    const fmt = n => String(Number(n.toFixed(3)));
+    const clean = attrs.replace(/\s+(?:width|height)\s*=\s*["'][^"']*["']/gi, '');
+    return `<svg${clean} width="${fmt(w)}" height="${fmt(h)}">`;
   });
 }
 
