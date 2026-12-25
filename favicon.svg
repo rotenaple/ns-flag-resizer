@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .a { fill: #222222; }
+    .b { fill: #bbbbbb; }
+    @media (prefers-color-scheme: dark) {
+      .a { fill: #f2f2f2; }
+      .b { fill: #777777; }
+    }
+  </style>
+  <path class="a" d="M12 11C25 6 38 15 57 10v25C38 40 25 31 12 36Z"/>
+  <path class="b" d="M12 28C25 23 38 32 57 27v8C38 40 25 31 12 36Z"/>
+  <rect class="a" x="7" y="9" width="5.5" height="41" rx="2.75"/>
+  <rect class="a" x="39" y="44" width="7.5" height="7.5" rx="2"/>
+  <rect class="a" x="48.5" y="51" width="6" height="6" rx="1.75"/>
+</svg>
