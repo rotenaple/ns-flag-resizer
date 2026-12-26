@@ -136,11 +136,13 @@
         <label title="Output image will be an SVG file even if the input is a raster image"><input id="optWebp" type="checkbox" checked> WebP</label>
         <label title="Output image will be an SVG file even if the input is a raster image"><input id="optAvif" type="checkbox" checked> AVIF<span id="avifMobileWarn" class="hint" style="display:none"> (slow on mobile)</span></label>
         <label><input id="optJpeg" type="checkbox"> JPEG</label>
-        <label><input id="optPng" type="checkbox" checked> PNG</label>
-        <label title="Output image will be an SVG file even if the input is a raster image"><input id="optPngSvg" type="checkbox" checked> PNG</label>
+        <label><input id="optPng" type="checkbox" checked title="Standalone PNG file if the input is a raster image"> PNG</label>
+        <label title="Output image will be an SVG file even if the input is a raster image"><input id="optPngSvg" type="checkbox" checked> PNG (SVG)</label>
         <label><input id="optBake" type="checkbox" checked title="Flattens nested transforms into viewBox coordinates"> Flatten transforms</label>
         <label><input id="optSvgo" type="checkbox" checked> Minify SVG</label>
         <label><input id="optCull" type="checkbox" checked title="Removes path anchors and subpaths that are invisible or completely obscured by other elements"> Cull hidden anchors</label>
+        <label title="Embeds a hidden, readable 1-bit bitmap annotation behind the artwork in SVG output; turns off standalone JPEG/PNG output"><input id="optAnnotate" type="checkbox"> Add SVG annotation</label>
+        <input id="annotText" type="text" placeholder="Annotation text (ASCII, e.g. source URL)" aria-label="Hidden annotation text" disabled style="flex:1 1 18rem;min-width:12rem">
         <button id="runBtn" disabled>Optimize</button>
         <button id="cancelBtn" style="display:none">Cancel</button>
       </div>
@@ -262,6 +264,8 @@
   <footer class="hint" style="margin-top:1.5rem;font-size:.8rem">Clanked using Gemini 4 Neon.</footer>
 
 <script type="module">
+import { FONT as ANNOT_FONT, renderText as renderAnnotationBitmap, encodePng1Bit as encodeAnnotationPng } from './microfont.js';
+
 // Tab switching
 document.querySelectorAll('.tab').forEach(btn => {
   btn.onclick = () => {
@@ -1492,6 +1496,29 @@ const runBtn = document.getElementById('runBtn');
 const cancelBtn = document.getElementById('cancelBtn');
 const fileLabel = document.getElementById('fileLabel');
 
+const OUTPUT_MODE_IDS = ['optWebp', 'optAvif', 'optJpeg', 'optPng', 'optPngSvg'];
+const SVG_OUTPUT_MODE_IDS = ['optWebp', 'optAvif', 'optPngSvg'];
+const RASTER_OUTPUT_MODE_IDS = ['optJpeg', 'optPng'];
+function updateAnnotationUi() {
+  const on = document.getElementById('optAnnotate').checked;
+  for (const id of RASTER_OUTPUT_MODE_IDS) document.getElementById(id).disabled = on;
+  document.getElementById('annotText').disabled = !on;
+}
+function enforceAnnotationModes() {
+  if (!document.getElementById('optAnnotate').checked) return;
+  for (const id of RASTER_OUTPUT_MODE_IDS) document.getElementById(id).checked = false;
+  if (!SVG_OUTPUT_MODE_IDS.some(id => document.getElementById(id).checked)) {
+    document.getElementById('optPngSvg').checked = true;
+  }
+}
+document.getElementById('optAnnotate').addEventListener('change', () => {
+  enforceAnnotationModes();
+  updateAnnotationUi();
+});
+OUTPUT_MODE_IDS.forEach(id => document.getElementById(id).addEventListener('change', updateAnnotationUi));
+enforceAnnotationModes();
+updateAnnotationUi();
+
 cancelBtn.onclick = () => {
   cancelled = true;
   activeWorkers.forEach(w => w.terminate());
@@ -1514,6 +1541,7 @@ wireDrop(drop, fileInput, f => {
   selectedFile = f;
   fileLabel.innerHTML = `Selected: <b>${f.name}</b> (${(f.size/1000).toFixed(1)} KB)`;
   runBtn.disabled = false;
+  updateAnnotationUi();
 });
 
 function logLine(msg) {
@@ -1586,6 +1614,15 @@ runBtn.onclick = async () => {
 
     const ext = (selectedFile.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
     const isRaster = RASTER_EXTS.has(ext);
+    const annotateWanted = document.getElementById('optAnnotate').checked;
+    let annotationTextToEmbed = null;
+    if (annotateWanted) {
+      annotationTextToEmbed = document.getElementById('annotText').value.trim();
+      if (!annotationTextToEmbed) throw new Error('Enter annotation text or uncheck "Add SVG annotation".');
+    }
+    let annotation = null, annotationVerified = false;
+    const annotationFor = svg => annotationTextToEmbed
+      ? createAnnotation(annotationTextToEmbed, getSvgViewBox(svg)) : null;
     let template = '', refSvg = '', vectorCulled = false;
     const anchorPayloads = [];
     const imgs = [];
@@ -1604,10 +1641,12 @@ runBtn.onclick = async () => {
       const info = classifyImageData(imgData);
       template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${imgData.width}" height="${imgData.height}" viewBox="0 0 ${imgData.width} ${imgData.height}"><image width="${imgData.width}" height="${imgData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
       refSvg = template.replace('@@IMG_0@@', `data:${selectedFile.type || 'image/png'};base64,${bytesToBase64(buf)}`);
+      annotation = annotationFor(template);
       imgs.push({ idx: 0, imgData, origBytes: buf.length, ...info });
     } else {
       const svgText = await selectedFile.text();
       refSvg = svgText;
+      annotation = annotationFor(svgText);
       const matches = [...svgText.matchAll(DATA_URI_RE)];
       if (!matches.length) {
         // Pure vector SVG: test SVGO precision levels, plus rasterized fallback if still over target
@@ -1615,6 +1654,8 @@ runBtn.onclick = async () => {
         const refData = await renderSvgToImageData(refSvg, 600);
         if (origBlobUrl) URL.revokeObjectURL(origBlobUrl);
         origBlobUrl = URL.createObjectURL(new Blob([refSvg], { type: 'image/svg+xml' }));
+        if (annotation) await ensureAnnotationHidden(refSvg, refData, annotation);
+        annotationVerified = true;
 
         let base = ensureSvgDimensions(useBake ? bakeSvgTransforms(svgText, 0, logLine) : svgText);
         if (useCull) {
@@ -1642,9 +1683,10 @@ runBtn.onclick = async () => {
               plugins: [{ name: 'preset-default', params: { overrides: { cleanupIds: false } } }],
             });
             if (res && res.data) {
-              const candidateSvg = ensureSvgDimensions(res.data);
+              const candidateBase = ensureSvgDimensions(res.data);
+              const candidateSvg = annotation ? injectAnnotation(candidateBase, annotation) : candidateBase;
               const len = enc.encode(candidateSvg).length;
-              if (p >= 1 && len < smallestVecLen) { smallestVecSvg = candidateSvg; smallestVecLen = len; }
+              if (p >= 1 && len < smallestVecLen) { smallestVecSvg = candidateBase; smallestVecLen = len; }
               if (len <= targetBytes) {
                 const cData = await renderSvgToImageData(candidateSvg, 600);
                 const met = calcMetrics(cData, refData);
@@ -1748,12 +1790,24 @@ runBtn.onclick = async () => {
         warnEl.style.display = 'block';
       }
     }
-    logLine(`Markup: ${markupBytes.toLocaleString()} B | Image budget: ${Math.max(0, targetBytes - markupBytes).toLocaleString()} B`);
     if (markupBytes >= targetBytes) throw new Error(`SVG markup alone (${markupBytes.toLocaleString()} B) exceeds target.`);
 
     const refData = await renderSvgToImageData(refSvg, 600);
     if (origBlobUrl) URL.revokeObjectURL(origBlobUrl);
     origBlobUrl = URL.createObjectURL(new Blob([refSvg], { type: 'image/svg+xml' }));
+
+    if (annotation && !annotationVerified) {
+      await ensureAnnotationHidden(refSvg, refData, annotation);
+      annotationVerified = true;
+    }
+    if (annotation) {
+      const annotationMarkup = annotationImageTag(annotation, template);
+      template = injectAnnotation(template, annotation);
+      markupBytes = new TextEncoder().encode(template.replace(/@@IMG_\d+@@/g, '')).length;
+      logLine(`Annotation: ${annotation.width}x${annotation.height} 1-bit bitmap, ${annotation.pngBytes.toLocaleString()} B PNG, ${annotationMarkup.length.toLocaleString()} B markup`);
+      if (markupBytes >= targetBytes) throw new Error(`SVG markup with annotation (${markupBytes.toLocaleString()} B) exceeds target.`);
+    }
+    logLine(`Markup: ${markupBytes.toLocaleString()} B${annotation ? ' (incl. annotation)' : ''} | Image budget: ${Math.max(0, targetBytes - markupBytes).toLocaleString()} B`);
 
     let smoothImgs = imgs.filter(x => x.kind === 'smooth');
     let detailImgs = imgs.filter(x => x.kind !== 'smooth');
@@ -2160,6 +2214,172 @@ function ensureSvgDimensions(svgText) {
     const clean = attrs.replace(/\s+(?:width|height)\s*=\s*["'][^"']*["']/gi, '');
     return `<svg${clean} width="${fmt(w)}" height="${fmt(h)}">`;
   });
+}
+
+// --- Hidden human-readable annotation (1-bit bitmap behind the artwork) ----
+const ANNOT_SCALE = 2;
+const ANNOT_PADDING = 4;
+const ANNOT_MARGIN = 4;
+
+function getSvgViewBox(svgText) {
+  const m = String(svgText).match(/<svg\b[^>]*\bviewBox\s*=\s*["']([^"']+)["']/i);
+  if (!m) return null;
+  const p = m[1].trim().split(/[\s,]+/).map(Number);
+  return p.length === 4 && p.every(Number.isFinite) && p[2] > 0 && p[3] > 0
+    ? { x: p[0], y: p[1], w: p[2], h: p[3] }
+    : null;
+}
+
+function wrapAnnotationText(text, maxCols) {
+  const lines = [];
+  for (const rawLine of String(text).replace(/\r\n?/g, '\n').split('\n')) {
+    let rest = rawLine.replace(/\t/g, '    ');
+    if (!rest.length) { lines.push(''); continue; }
+    while (rest.length > maxCols) {
+      let cut = rest.lastIndexOf(' ', maxCols);
+      if (cut < Math.max(8, Math.floor(maxCols * 0.4))) cut = maxCols;
+      lines.push(rest.slice(0, cut).replace(/\s+$/, ''));
+      rest = rest.slice(cut).replace(/^\s+/, '');
+    }
+    lines.push(rest);
+  }
+  return lines.join('\n');
+}
+
+function buildAnnotationBitmap(annotation, scale) {
+  const view = annotation.viewBox;
+  const advance = ANNOT_FONT.advance;
+  const fitW = Math.max(8, view.w - 2 * ANNOT_MARGIN);
+  const cols = Math.max(4, Math.min(72,
+    Math.floor((fitW - 2 * ANNOT_PADDING) / (advance * scale)) || 48));
+  const wrapped = wrapAnnotationText(annotation.text, cols);
+  const bmp = renderAnnotationBitmap(wrapped, { scale, padding: ANNOT_PADDING });
+  const png = encodeAnnotationPng(bmp);
+  annotation.scale = scale;
+  annotation.href = 'data:image/png;base64,' + bytesToBase64(png);
+  annotation.width = bmp.width;
+  annotation.height = bmp.height;
+  annotation.pngBytes = png.length;
+  annotation.x = view.x + ANNOT_MARGIN;
+  annotation.y = view.y + ANNOT_MARGIN;
+}
+
+function createAnnotation(text, viewBox) {
+  const view = viewBox || { x: 0, y: 0, w: 640, h: 480 };
+  const annotation = { text, viewBox: view };
+  // Prefer 2x pixel scaling for easy reading; fall back to 1x if 2x cannot
+  // fit the annotation inside the viewBox.
+  buildAnnotationBitmap(annotation, ANNOT_SCALE);
+  const fitH = Math.max(8, view.h - 2 * ANNOT_MARGIN);
+  if (annotation.width > view.w - 2 * ANNOT_MARGIN || annotation.height > fitH) {
+    buildAnnotationBitmap(annotation, 1);
+  }
+  return annotation;
+}
+
+function annotationImageTag(annotation, svgText) {
+  const vb = annotation.viewBox || getSvgViewBox(svgText) || { x: 0, y: 0, w: annotation.width, h: annotation.height };
+  const fmt = n => String(Number(n.toFixed(3)));
+  const x = annotation.x ?? (vb.x + ANNOT_MARGIN);
+  const y = annotation.y ?? (vb.y + ANNOT_MARGIN);
+  return `<image x="${fmt(x)}" y="${fmt(y)}" width="${annotation.width}" height="${annotation.height}" href="${annotation.href}"/>`;
+}
+
+// Painted first (bottom of the stack) so the existing opaque artwork covers it.
+function injectAnnotation(svgText, annotation) {
+  if (!annotation) return svgText;
+  const tag = annotationImageTag(annotation, svgText);
+  return svgText.replace(/<svg\b[^>]*>/, m => m + tag);
+}
+
+// Move the annotation to an area that is fully opaque in the rendered artwork.
+// Returns false if no such area of the required size exists.
+async function placeAnnotationUnderOpaqueArtwork(refSvg, annotation) {
+  const vb = annotation.viewBox;
+  const H = 600;
+  const W = Math.max(1, Math.round((vb.w / vb.h) * H));
+  let pixels;
+  try {
+    pixels = await renderSvgTransparent(normalizeSvgSize(refSvg, vb.w, vb.h), W, H);
+  } catch {
+    return false;
+  }
+  if (pixels.width !== W || pixels.height !== H) return false;
+  const data = pixels.data;
+
+  // Prefix sum of fully opaque pixels so rectangle coverage checks are O(1).
+  const stride = W + 1;
+  const prefix = new Int32Array(stride * (H + 1));
+  for (let y = 0; y < H; y++) {
+    let row = 0;
+    const base = (y + 1) * stride, prev = y * stride;
+    for (let x = 0; x < W; x++) {
+      if (data[(y * W + x) * 4 + 3] === 255) row++;
+      prefix[base + x + 1] = prefix[prev + x + 1] + row;
+    }
+  }
+  const isOpaqueRect = (x, y, w, h) => x >= 0 && y >= 0 && x + w <= W && y + h <= H &&
+    prefix[(y + h) * stride + x + w] - prefix[y * stride + x + w] -
+    prefix[(y + h) * stride + x] + prefix[y * stride + x] === w * h;
+
+  const sx = W / vb.w, sy = H / vb.h;
+  const curX = annotation.x ?? (vb.x + ANNOT_MARGIN);
+  const curY = annotation.y ?? (vb.y + ANNOT_MARGIN);
+  const cx0 = Math.floor((curX - vb.x) * sx), cy0 = Math.floor((curY - vb.y) * sy);
+  const cx1 = Math.ceil((curX + annotation.width - vb.x) * sx);
+  const cy1 = Math.ceil((curY + annotation.height - vb.y) * sy);
+  if (isOpaqueRect(cx0, cy0, cx1 - cx0, cy1 - cy0)) {
+    annotation.x = curX;
+    annotation.y = curY;
+    return true;
+  }
+
+  // Search for any fully opaque rectangle large enough, with a 1px safety margin.
+  const rw = Math.ceil(annotation.width * sx) + 2;
+  const rh = Math.ceil(annotation.height * sy) + 2;
+  if (rw > W || rh > H) return false;
+  for (let y = 0; y + rh <= H; y++) {
+    for (let x = 0; x + rw <= W; x++) {
+      if (isOpaqueRect(x, y, rw, rh)) {
+        annotation.x = vb.x + (x + 1) / sx;
+        annotation.y = vb.y + (y + 1) / sy;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Verify the annotation changes nothing in the rendered result.
+async function annotationIsHidden(refSvg, refData, annotation) {
+  try {
+    const testData = await renderSvgToImageData(injectAnnotation(refSvg, annotation), 600);
+    if (testData.width !== refData.width || testData.height !== refData.height) return false;
+    const a = testData.data, b = refData.data;
+    for (let i = 0; i < a.length; i += 4) {
+      if (Math.abs(a[i] - b[i]) > 1 || Math.abs(a[i + 1] - b[i + 1]) > 1 ||
+          Math.abs(a[i + 2] - b[i + 2]) > 1 || Math.abs(a[i + 3] - b[i + 3]) > 1) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Place the annotation under opaque artwork (trying 1x if 2x cannot fit) and
+// verify it is invisible. Throws a clear error instead of silently skipping it.
+async function ensureAnnotationHidden(refSvg, refData, annotation) {
+  let placed = await placeAnnotationUnderOpaqueArtwork(refSvg, annotation);
+  if (!placed && annotation.scale > 1) {
+    buildAnnotationBitmap(annotation, 1);
+    placed = await placeAnnotationUnderOpaqueArtwork(refSvg, annotation);
+  }
+  if (!placed) {
+    throw new Error('Cannot hide annotation: the artwork has no fully opaque area large enough. Shorten the annotation or add an opaque background.');
+  }
+  if (!(await annotationIsHidden(refSvg, refData, annotation))) {
+    throw new Error('Cannot hide annotation: it would be visible in the rendered image.');
+  }
 }
 
 async function renderFileToImageData(file, targetH = 600) {
