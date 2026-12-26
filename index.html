@@ -141,7 +141,7 @@
         <label><input id="optBake" type="checkbox" checked title="Flattens nested transforms into viewBox coordinates"> Flatten transforms</label>
         <label><input id="optSvgo" type="checkbox" checked> Minify SVG</label>
         <label><input id="optCull" type="checkbox" checked title="Removes path anchors and subpaths that are invisible or completely obscured by other elements"> Cull hidden anchors</label>
-        <label title="Embeds a hidden, readable 1-bit bitmap annotation behind the artwork in SVG output; turns off standalone JPEG/PNG output"><input id="optAnnotate" type="checkbox"> Add SVG annotation</label>
+        <label title="Embeds a hidden, readable 1-bit text + QR bitmap annotation behind the artwork in SVG output; turns off standalone JPEG/PNG output"><input id="optAnnotate" type="checkbox"> Add SVG annotation</label>
         <input id="annotText" type="text" placeholder="Annotation text (ASCII, e.g. source URL)" aria-label="Hidden annotation text" disabled style="flex:1 1 18rem;min-width:12rem">
         <button id="runBtn" disabled>Optimize</button>
         <button id="cancelBtn" style="display:none">Cancel</button>
@@ -264,7 +264,7 @@
   <footer class="hint" style="margin-top:1.5rem;font-size:.8rem">Clanked using Gemini 4 Neon.</footer>
 
 <script type="module">
-import { FONT as ANNOT_FONT, renderText as renderAnnotationBitmap, encodePng1Bit as encodeAnnotationPng } from './microfont.js';
+import { FONT as ANNOT_FONT, renderText as renderAnnotationBitmap } from './microfont.js';
 
 // Tab switching
 document.querySelectorAll('.tab').forEach(btn => {
@@ -1619,10 +1619,11 @@ runBtn.onclick = async () => {
     if (annotateWanted) {
       annotationTextToEmbed = document.getElementById('annotText').value.trim();
       if (!annotationTextToEmbed) throw new Error('Enter annotation text or uncheck "Add SVG annotation".');
+      await Promise.all([loadQrCodeGenerator(), loadAnnotationWebpEncoder()]);
     }
     let annotation = null, annotationVerified = false;
-    const annotationFor = svg => annotationTextToEmbed
-      ? createAnnotation(annotationTextToEmbed, getSvgViewBox(svg)) : null;
+    const annotationFor = async svg => annotationTextToEmbed
+      ? await createAnnotation(annotationTextToEmbed, getSvgViewBox(svg)) : null;
     let template = '', refSvg = '', vectorCulled = false;
     const anchorPayloads = [];
     const imgs = [];
@@ -1641,12 +1642,12 @@ runBtn.onclick = async () => {
       const info = classifyImageData(imgData);
       template = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${imgData.width}" height="${imgData.height}" viewBox="0 0 ${imgData.width} ${imgData.height}"><image width="${imgData.width}" height="${imgData.height}" preserveAspectRatio="none" xlink:href="@@IMG_0@@"/></svg>`;
       refSvg = template.replace('@@IMG_0@@', `data:${selectedFile.type || 'image/png'};base64,${bytesToBase64(buf)}`);
-      annotation = annotationFor(template);
+      annotation = await annotationFor(template);
       imgs.push({ idx: 0, imgData, origBytes: buf.length, ...info });
     } else {
       const svgText = await selectedFile.text();
       refSvg = svgText;
-      annotation = annotationFor(svgText);
+      annotation = await annotationFor(svgText);
       const annotationUris = getAnnotationDataUriSet(svgText);
       if (annotationUris.size) logLine(`Preserved ${annotationUris.size} existing SVG annotation layer(s).`);
       const matches = [...svgText.matchAll(DATA_URI_RE)]
@@ -1808,7 +1809,7 @@ runBtn.onclick = async () => {
       const annotationMarkup = annotationImageTag(annotation, template);
       template = injectAnnotation(template, annotation);
       markupBytes = new TextEncoder().encode(template.replace(/@@IMG_\d+@@/g, '')).length;
-      logLine(`Annotation: ${annotation.width}x${annotation.height} 1-bit bitmap, ${annotation.pngBytes.toLocaleString()} B PNG, ${annotationMarkup.length.toLocaleString()} B markup`);
+      logLine(`Annotation: ${annotation.width}x${annotation.height} lossless WebP text+QR bitmap, ${annotation.imageBytes.toLocaleString()} B, ${annotationMarkup.length.toLocaleString()} B markup`);
       if (markupBytes >= targetBytes) throw new Error(`SVG markup with annotation (${markupBytes.toLocaleString()} B) exceeds target.`);
     }
     logLine(`Markup: ${markupBytes.toLocaleString()} B${annotation ? ' (incl. annotation)' : ''} | Image budget: ${Math.max(0, targetBytes - markupBytes).toLocaleString()} B`);
@@ -2224,6 +2225,46 @@ function ensureSvgDimensions(svgText) {
 const ANNOT_SCALE = 2;
 const ANNOT_PADDING = 4;
 const ANNOT_MARGIN = 4;
+const QR_ECC = 'M';
+const QR_QUIET_ZONE = 4;
+
+let qrCodeGenerator = null;
+async function loadQrCodeGenerator() {
+  if (qrCodeGenerator) return qrCodeGenerator;
+  try {
+    const mod = await import('https://esm.sh/qrcode-generator@1.4.4');
+    qrCodeGenerator = mod.default || mod;
+  } catch (e) {
+    throw new Error('Could not load QR code generator: ' + (e?.message || e));
+  }
+  if (typeof qrCodeGenerator !== 'function') throw new Error('Could not load QR code generator.');
+  return qrCodeGenerator;
+}
+
+let annotationWebpEncode = null;
+async function loadAnnotationWebpEncoder() {
+  if (annotationWebpEncode) return annotationWebpEncode;
+  try {
+    const mod = await import('https://esm.sh/@jsquash/webp@1.4.0');
+    annotationWebpEncode = mod.encode || mod.default?.encode;
+  } catch (e) {
+    throw new Error('Could not load WebP encoder: ' + (e?.message || e));
+  }
+  if (typeof annotationWebpEncode !== 'function') throw new Error('Could not load WebP encoder.');
+  return annotationWebpEncode;
+}
+
+function buildQrMatrix(text) {
+  const qr = qrCodeGenerator(0, QR_ECC);
+  qr.addData(text, 'Byte');
+  try {
+    qr.make();
+  } catch {
+    throw new Error('Annotation text is too long to encode as a QR code.');
+  }
+  const size = qr.getModuleCount();
+  return { size, isDark: (r, c) => qr.isDark(r, c) };
+}
 
 function getSvgViewBox(svgText) {
   const m = String(svgText).match(/<svg\b[^>]*\bviewBox\s*=\s*["']([^"']+)["']/i);
@@ -2250,33 +2291,81 @@ function wrapAnnotationText(text, maxCols) {
   return lines.join('\n');
 }
 
-function buildAnnotationBitmap(annotation, scale) {
+async function buildAnnotationBitmap(annotation, scale) {
   const view = annotation.viewBox;
   const advance = ANNOT_FONT.advance;
   const fitW = Math.max(8, view.w - 2 * ANNOT_MARGIN);
   const cols = Math.max(4, Math.min(72,
     Math.floor((fitW - 2 * ANNOT_PADDING) / (advance * scale)) || 48));
   const wrapped = wrapAnnotationText(annotation.text, cols);
-  const bmp = renderAnnotationBitmap(wrapped, { scale, padding: ANNOT_PADDING });
-  const png = encodeAnnotationPng(bmp);
+  const textBmp = renderAnnotationBitmap(wrapped, { scale, padding: ANNOT_PADDING });
+
+  // Bundle the readable text and a standard QR code in one bitmap.
+  const qr = annotation.qr || (annotation.qr = buildQrMatrix(annotation.text));
+  const qrSide = (qr.size + QR_QUIET_ZONE * 2) * scale;
+  const gap = 3 * scale;
+  const width = Math.max(textBmp.width, qrSide);
+  const height = textBmp.height + gap + qrSide;
+  const bits = new Uint8Array(width * height);
+
+  const tx = Math.floor((width - textBmp.width) / 2);
+  for (let y = 0; y < textBmp.height; y++) {
+    bits.set(textBmp.bits.subarray(y * textBmp.width, (y + 1) * textBmp.width), y * width + tx);
+  }
+  const qx = Math.floor((width - qrSide) / 2);
+  const qy = textBmp.height + gap;
+  for (let r = 0; r < qr.size; r++) {
+    for (let c = 0; c < qr.size; c++) {
+      if (!qr.isDark(r, c)) continue;
+      const x = qx + (c + QR_QUIET_ZONE) * scale;
+      const y0 = qy + (r + QR_QUIET_ZONE) * scale;
+      for (let sy = 0; sy < scale; sy++) {
+        const start = (y0 + sy) * width + x;
+        bits.fill(1, start, start + scale);
+      }
+    }
+  }
+
+  // Lossless WebP: NationStates' SVG sanitiser strips embedded PNG data URIs
+  // but accepts embedded WebP/AVIF images referenced with xlink:href.
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0, p = 0; i < bits.length; i++, p += 4) {
+    const v = bits[i] ? 0 : 255;
+    rgba[p] = v;
+    rgba[p + 1] = v;
+    rgba[p + 2] = v;
+    rgba[p + 3] = 255;
+  }
+  let imageBytes;
+  try {
+    const buf = await annotationWebpEncode(new ImageData(rgba, width, height), {
+      quality: 100,
+      alpha_quality: 100,
+      lossless: 1,
+      method: 4,
+    });
+    imageBytes = new Uint8Array(buf);
+  } catch (e) {
+    throw new Error('Could not encode annotation image: ' + (e?.message || e));
+  }
   annotation.scale = scale;
-  annotation.href = 'data:image/png;base64,' + bytesToBase64(png);
-  annotation.width = bmp.width;
-  annotation.height = bmp.height;
-  annotation.pngBytes = png.length;
+  annotation.href = 'data:image/webp;base64,' + bytesToBase64(imageBytes);
+  annotation.width = width;
+  annotation.height = height;
+  annotation.imageBytes = imageBytes.length;
   annotation.x = view.x + ANNOT_MARGIN;
   annotation.y = view.y + ANNOT_MARGIN;
 }
 
-function createAnnotation(text, viewBox) {
+async function createAnnotation(text, viewBox) {
   const view = viewBox || { x: 0, y: 0, w: 640, h: 480 };
   const annotation = { text, viewBox: view };
   // Prefer 2x pixel scaling for easy reading; fall back to 1x if 2x cannot
   // fit the annotation inside the viewBox.
-  buildAnnotationBitmap(annotation, ANNOT_SCALE);
+  await buildAnnotationBitmap(annotation, ANNOT_SCALE);
   const fitH = Math.max(8, view.h - 2 * ANNOT_MARGIN);
   if (annotation.width > view.w - 2 * ANNOT_MARGIN || annotation.height > fitH) {
-    buildAnnotationBitmap(annotation, 1);
+    await buildAnnotationBitmap(annotation, 1);
   }
   return annotation;
 }
@@ -2286,7 +2375,9 @@ function annotationImageTag(annotation, svgText) {
   const fmt = n => String(Number(n.toFixed(3)));
   const x = annotation.x ?? (vb.x + ANNOT_MARGIN);
   const y = annotation.y ?? (vb.y + ANNOT_MARGIN);
-  return `<image data-nsf-annotation="1" x="${fmt(x)}" y="${fmt(y)}" width="${annotation.width}" height="${annotation.height}" href="${annotation.href}"/>`;
+  // Only attributes known to survive NationStates' SVG sanitiser, plus id as
+  // the annotation marker.
+  return `<image id="nsf-annotation" width="${annotation.width}" height="${annotation.height}" preserveAspectRatio="none" transform="translate(${fmt(x)} ${fmt(y)})" xlink:href="${annotation.href}"/>`;
 }
 
 // Find data URIs belonging to annotation images marked by this tool, so they
@@ -2296,7 +2387,7 @@ function getAnnotationDataUriSet(svgText) {
   try {
     const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
     if (!doc || doc.querySelector('parsererror')) return uris;
-    for (const el of doc.querySelectorAll('image[data-nsf-annotation]')) {
+    for (const el of doc.querySelectorAll('image[data-nsf-annotation], image[id^="nsf-annotation"]')) {
       const href = el.getAttribute('href') ||
         el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
         el.getAttribute('xlink:href') || '';
@@ -2310,6 +2401,9 @@ function getAnnotationDataUriSet(svgText) {
 function injectAnnotation(svgText, annotation) {
   if (!annotation) return svgText;
   const tag = annotationImageTag(annotation, svgText);
+  if (!/<svg\b[^>]*\bxmlns:xlink\s*=/i.test(svgText)) {
+    svgText = svgText.replace(/<svg\b([^>]*)>/, '<svg$1 xmlns:xlink="http://www.w3.org/1999/xlink">');
+  }
   return svgText.replace(/<svg\b[^>]*>/, m => m + tag);
 }
 
@@ -2392,7 +2486,7 @@ async function annotationIsHidden(refSvg, refData, annotation) {
 async function ensureAnnotationHidden(refSvg, refData, annotation) {
   let placed = await placeAnnotationUnderOpaqueArtwork(refSvg, annotation);
   if (!placed && annotation.scale > 1) {
-    buildAnnotationBitmap(annotation, 1);
+    await buildAnnotationBitmap(annotation, 1);
     placed = await placeAnnotationUnderOpaqueArtwork(refSvg, annotation);
   }
   if (!placed) {
