@@ -1647,7 +1647,10 @@ runBtn.onclick = async () => {
       const svgText = await selectedFile.text();
       refSvg = svgText;
       annotation = annotationFor(svgText);
-      const matches = [...svgText.matchAll(DATA_URI_RE)];
+      const annotationUris = getAnnotationDataUriSet(svgText);
+      if (annotationUris.size) logLine(`Preserved ${annotationUris.size} existing SVG annotation layer(s).`);
+      const matches = [...svgText.matchAll(DATA_URI_RE)]
+        .filter(m => !annotationUris.has(m[0].replace(/\s+/g, '')));
       if (!matches.length) {
         // Pure vector SVG: test SVGO precision levels, plus rasterized fallback if still over target
         logLine('Pure vector SVG (no embedded rasters). Testing vector minification...');
@@ -1731,7 +1734,8 @@ runBtn.onclick = async () => {
       } else {
         let idx = 0;
         for (let i = 0; i < matches.length; i++) anchorPayloads[i] = matches[i][0];
-        template = svgText.replace(DATA_URI_RE, () => `@@IMG_${idx++}@@`);
+        template = svgText.replace(DATA_URI_RE, m =>
+          annotationUris.has(m.replace(/\s+/g, '')) ? m : `@@IMG_${idx++}@@`);
         template = template.replace(/<image\b[^>]*>/g, tag => {
           if (tag.includes('preserveAspectRatio')) return tag;
           return tag.endsWith('/>') ? tag.slice(0, -2) + ' preserveAspectRatio="none"/>' : tag.slice(0, -1) + ' preserveAspectRatio="none">';
@@ -2282,7 +2286,24 @@ function annotationImageTag(annotation, svgText) {
   const fmt = n => String(Number(n.toFixed(3)));
   const x = annotation.x ?? (vb.x + ANNOT_MARGIN);
   const y = annotation.y ?? (vb.y + ANNOT_MARGIN);
-  return `<image x="${fmt(x)}" y="${fmt(y)}" width="${annotation.width}" height="${annotation.height}" href="${annotation.href}"/>`;
+  return `<image data-nsf-annotation="1" x="${fmt(x)}" y="${fmt(y)}" width="${annotation.width}" height="${annotation.height}" href="${annotation.href}"/>`;
+}
+
+// Find data URIs belonging to annotation images marked by this tool, so they
+// survive re-import untouched (not decoded, re-encoded, or culled).
+function getAnnotationDataUriSet(svgText) {
+  const uris = new Set();
+  try {
+    const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    if (!doc || doc.querySelector('parsererror')) return uris;
+    for (const el of doc.querySelectorAll('image[data-nsf-annotation]')) {
+      const href = el.getAttribute('href') ||
+        el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
+        el.getAttribute('xlink:href') || '';
+      if (/^data:image\//i.test(href)) uris.add(href.replace(/\s+/g, ''));
+    }
+  } catch {}
+  return uris;
 }
 
 // Painted first (bottom of the stack) so the existing opaque artwork covers it.
@@ -2410,7 +2431,9 @@ async function renderFileToImageData(file, targetH = 600) {
 async function inspectSvg(text) {
   const vb = (text.match(/viewBox="([^"]+)"/) || [,'(none)'])[1];
   const imgs = [];
+  const annotationUris = getAnnotationDataUriSet(text);
   for (const m of text.matchAll(DATA_URI_RE)) {
+    if (annotationUris.has(m[0].replace(/\s+/g, ''))) continue;
     const fmt = m[1], b64 = m[2].replace(/\s+/g, ''), raw = base64ToBytes(b64);
     const idata = await decodeBytesToImageData(raw, `image/${fmt === 'jpg' ? 'jpeg' : fmt}`);
     imgs.push({ fmt, bytes: raw.length, w: idata.width, h: idata.height, b64 });
